@@ -98,7 +98,7 @@ class EbpsBuildingController extends Controller
             ], 400);
 
         } catch (\Throwable $e) {
-            \Log::channel('ebps')->error('Failed in storeBuildingInfo method', [
+            \Log::error('Failed in storeBuildingInfo method', [
                 /* 'ebps_id'         => $ebps_id, */
                 'transaction_type'=> $transaction_type,
                 'error'           => $e->getMessage(),
@@ -125,11 +125,12 @@ class EbpsBuildingController extends Controller
         if ($validationError) {
             return $validationError; // returns 422
         }
-        $this->upsertFlat($data);
-
-        // 4) Main transactional upsert: building + owner                        // NEW
+        // Keep the flat record and related building data atomic.
         DB::beginTransaction();
         try {
+            $this->upsertFlat($data);
+
+            // Main transactional upsert: building + owner
             // 4a) Upsert building (create BIN if needed, map use_category, build geometry)
             $building = $this->upsertBuildingFromEbps($data);                   // NEW
 
@@ -143,7 +144,7 @@ class EbpsBuildingController extends Controller
 
         catch (\Throwable $e) {
             DB::rollBack();
-            \Log::channel('ebps')->error('TX failed (building+owner)', [
+            \Log::error('TX failed (building+owner)', [
                 'error'   => $e->getMessage(),
                 'payload' => $data,
             ]);
@@ -342,15 +343,34 @@ class EbpsBuildingController extends Controller
         }
         $normalize = function ($value) {
             if (is_array($value)) {
-                return implode(', ', array_filter($value));
+                $value = implode(', ', array_filter($value));
+            } else {
+                $parts = array_map('trim', explode(',', (string) $value));
+                $value = implode(', ', array_filter($parts));
             }
 
-            $parts = array_map('trim', explode(',', (string)$value));
-            return implode(', ', array_filter($parts));
+            return trim($value) === '' ? null : $value;
+        };
+        // owner_contact is a bigint column, so it cannot store a comma-separated
+        // list when multiple owners share the same phone number. Keep the first
+        // numeric phone value and ignore blank/non-numeric values.
+        $normalizeBigInt = function ($value): ?string {
+            $values = is_array($value)
+                ? $value
+                : explode(',', (string) $value);
+
+            foreach ($values as $candidate) {
+                $candidate = trim((string) $candidate);
+                if ($candidate !== '' && ctype_digit($candidate)) {
+                    return $candidate;
+                }
+            }
+
+            return null;
         };
         $ownerName   = data_get($data, 'HouseOwnerNm');
         $ownerGender = $normalize($rawGender);
-        $ownerPhone  = $normalize($rawPhone);
+        $ownerPhone  = $normalizeBigInt($rawPhone);
         $nid         = $normalize($rawNid);
 
         // If there’s an owners model, use it; otherwise, raw table insert/update
@@ -560,7 +580,7 @@ class EbpsBuildingController extends Controller
             ], 200);
 
         } catch (\Throwable $e) {
-            \Log::channel('ebps')->error('Failed inserting SS flat table data', [
+            \Log::error('Failed inserting SS flat table data', [
                 'ebps_id' => $buildingPermitId,
                 'error'   => $e->getMessage(),
             ]);
@@ -1133,7 +1153,7 @@ class EbpsBuildingController extends Controller
             ], 200);
 
         } catch (\Throwable $e) {
-            \Log::channel('ebps')->error('Failed inserting Completion flat table data', [
+            \Log::error('Failed inserting Completion flat table data', [
                 'ebps_id' => $data['Bldgprmt_TID'] ?? null,
                 'error'   => $e->getMessage(),
             ]);
@@ -1202,7 +1222,7 @@ class EbpsBuildingController extends Controller
                             }
                         }
                     } catch (\Throwable $e) {
-                        \Log::channel('ebps')->error('Error saving completion image', [
+                        \Log::error('Error saving completion image', [
                             'ebps_id' => $ebpsId,
                             'slot'    => $slot,
                             'error'   => $e->getMessage(),
@@ -1294,7 +1314,7 @@ class EbpsBuildingController extends Controller
                 Storage::disk('public')->put($path, $decoded);
 
             } catch (\Throwable $e) {
-                \Log::channel('ebps')->error('Completion image save failed', [
+                \Log::error('Completion image save failed', [
                     'bin'   => $bin,
                     'slot'  => $slot,
                     'error' => $e->getMessage(),
