@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Log;
 class Kernel extends ConsoleKernel
 {
     protected $commands = [
+      \App\Console\Commands\SyncEbpsBuildings::class,
         \App\Console\Commands\KpiCron::class,
 
         // update table counts
@@ -16,7 +17,8 @@ class Kernel extends ConsoleKernel
         \App\Console\Commands\GridsnWardpl_whenBuildingCron::class,
         \App\Console\Commands\GridsnWardpl_whenContainmentCron::class,
         \App\Console\Commands\GridsnWardpl_whenRoadlineCron::class,
-        
+
+
         // Build functions and triggers
         \App\Console\Commands\GridsnWardpl_fncntgrCron::class,
         \App\Console\Commands\SwmPaymentFunctionBuild::class,
@@ -28,7 +30,7 @@ class Kernel extends ConsoleKernel
 
     protected function schedule(Schedule $schedule)
     {
-       
+
         // Schedule the command to run at midnight on January 1st
         $schedule->command('kpi:cron')->cron('0 0 1 1 *')->onSuccess(function () {
             Log::info('kpi:cron command executed at midnight on January 1st.');
