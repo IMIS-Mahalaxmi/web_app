@@ -2,15 +2,18 @@
 
 namespace App\Http\Controllers\Api;
 use Illuminate\Support\Facades\Cache;
+use App\Jobs\ProcessEbpsInternalTablesJob;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;                 // CHANGED: ensure DB facade is imported
 use Carbon\Carbon;
 use App\Models\BuildingInfo\Building;             // CHANGED: Eloquent model must point to building_info.buildings
+use App\Models\BuildingInfo\FunctionalUse;
+use App\Models\BuildingInfo\StructureType;
 use App\Models\BuildingInfo\UseCategory;          // CHANGED: used to map purpose name -> id
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Storage;
-use App\Jobs\ProcessBulkBuildingJob;
+use Illuminate\Support\Facades\Schema;
 
 class EbpsBuildingController extends Controller
 {
@@ -27,7 +30,7 @@ class EbpsBuildingController extends Controller
 
         return response()->json([
             'success' => true,
-            'status'  => $status,
+            'status' => $status,
             'summary' => $result, // null until done/failed
         ]);
     }
@@ -50,74 +53,152 @@ class EbpsBuildingController extends Controller
         }
 
         // ✅ safety: ensure runtime queue is correct (remove later)
-        if (config('queue.default') !== 'database') {
-            return response()->json([
-                'success' => false,
-                'message' => 'Queue is not set to database at runtime',
-                'runtime_queue' => config('queue.default')
-            ], 500);
-        }
+        // Jobs are intentionally bypassed here; this endpoint stores rows now
+        // and schedules the internal table updates after the response.
 
         $jobId = (string) Str::uuid();
 
-        Cache::put("bulkbuilding:payload:$jobId", [
-            'transaction_type' => $transaction_type,
-            'records' => $records,
-            'submitted_at' => now()->toDateTimeString(),
-        ], now()->addHours(6));
+        Cache::put("bulkbuilding:status:$jobId", "running", now()->addHours(6));
 
-        Cache::put("bulkbuilding:status:$jobId", "queued", now()->addHours(6));
+        $summary = ['inserted' => 0, 'failed' => 0, 'errors' => []];
+        foreach ($records as $index => $row) {
+            try {
+                $rowRequest = Request::create('/', 'POST', $row);
+                $response = $this->storeBuildingInfo($transaction_type, $rowRequest);
+                $payload = method_exists($response, 'getData') ? $response->getData(true) : [];
 
-        ProcessBulkBuildingJob::dispatch($jobId);
+                if (($payload['success'] ?? false) !== true) {
+                    throw new \RuntimeException($payload['message'] ?? $payload['error_details'] ?? 'Row failed');
+                }
+
+                $summary['inserted']++;
+            } catch (\Throwable $e) {
+                $summary['failed']++;
+                $summary['errors'][] = [
+                    'index' => $index,
+                    'ApplicationNumber' => $row['ApplicationNumber'] ?? null,
+                    'BldgPrmt_TID' => $row['BldgPrmt_TID'] ?? $row['Bldgprmt_TID'] ?? $row['Bldgprmt_tid'] ?? null,
+                    'error' => $e->getMessage(),
+                ];
+            }
+        }
+
+        Cache::put("bulkbuilding:result:$jobId", $summary, now()->addHours(6));
+        Cache::put("bulkbuilding:status:$jobId", $summary['failed'] > 0 ? "failed" : "done", now()->addHours(6));
 
         return response()->json([
             'success' => true,
-            'message' => 'Bulk import queued',
-            'job_id'  => $jobId
+            'message' => 'Bulk import accepted',
+            'job_id' => $jobId,
+            'summary' => $summary
         ], 202);
     }
 
     public function storeBuildingInfo($transaction_type, Request $request)
     {
+        $this->logIncomingEbpsPayload($transaction_type, $request);
 
         try {
             if ($transaction_type === 'ApplicationForVacantLand') {
-                return $this->handleVacantLand( $request);  // CHANGED: thin entry, delegates work
+                return $this->handleVacantLand($request);  // CHANGED: thin entry, delegates work
             } elseif ($transaction_type === 'SuperStructure') {
                 return $this->handleSuperStructure($request); // TODO
             } elseif ($transaction_type === 'Completion') {
-                return $this->handleBuildingComplition( $request); // TODO
+                return $this->handleBuildingComplition($request); // TODO
             }
 
             // Unsupported transaction
             return response()->json([
-                'success'      => false,
+                'success' => false,
                 'responseCode' => '400',
-                'error_code'   => 'INVALID_TRANSACTION_TYPE',
-                'message'      => "The transaction type '{$transaction_type}' is not supported."
+                'error_code' => 'INVALID_TRANSACTION_TYPE',
+                'message' => "The transaction type '{$transaction_type}' is not supported."
             ], 400);
 
         } catch (\Throwable $e) {
-            \Log::error('Failed in storeBuildingInfo method', [
+            \Log::channel('ebps')->error('Failed in storeBuildingInfo method', [
                 /* 'ebps_id'         => $ebps_id, */
-                'transaction_type'=> $transaction_type,
-                'error'           => $e->getMessage(),
-                'timestamp'       => Carbon::now()->toDateTimeString()
+                'transaction_type' => $transaction_type,
+                'error' => $e->getMessage(),
+                'timestamp' => Carbon::now()->toDateTimeString()
             ]);
 
             return response()->json([
-                'success'      => false,
+                'success' => false,
                 'responseCode' => '500',
-                'error_code'   => 'EXCEPTION',
-                'message'      => 'Internal Server Error',
-                'error_details'=> $e->getMessage(),
+                'error_code' => 'EXCEPTION',
+                'message' => 'Internal Server Error',
+                'error_details' => $e->getMessage(),
             ], 500);
+        }
+    }
+
+    protected function logIncomingEbpsPayload(string $transactionType, Request $request): void
+    {
+        $logContext = [
+            'transaction_type_path' => $transactionType,
+            'ip' => $request->ip(),
+            'timestamp' => Carbon::now()->toDateTimeString(),
+        ];
+
+        try {
+            $now = Carbon::now();
+            $rawBody = $request->getContent();
+            $payload = $request->all();
+
+            $directory = storage_path('logs/ebps/raw-json/' . $now->format('Y-m-d'));
+            if (!is_dir($directory)) {
+                @mkdir($directory, 0775, true);
+            }
+
+            $ebpsId = data_get($payload, 'BldgPrmt_TID')
+                ?? data_get($payload, 'Bldgprmt_TID')
+                ?? data_get($payload, 'Bldgprmt_tid')
+                ?? 'unknown';
+
+            $fileName = $now->format('His_u') . '_' . $transactionType . '_' . $ebpsId . '_' . Str::uuid() . '.json';
+            $filePath = $directory . DIRECTORY_SEPARATOR . $fileName;
+
+            $written = @file_put_contents(
+                $filePath,
+                $rawBody !== '' ? $rawBody : json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)
+            );
+
+            if ($written === false) {
+                $filePath = null;
+            }
+
+            $this->writeEbpsLog('info', 'Incoming EBPS building payload', [
+                'transaction_type_path' => $transactionType,
+                'payload_file' => $filePath,
+                'payload' => $payload,
+                'raw_body' => $rawBody,
+                'ip' => $request->ip(),
+                'timestamp' => $now->toDateTimeString(),
+            ]);
+        } catch (\Throwable $e) {
+            $this->writeEbpsLog('error', 'Failed to write incoming EBPS raw payload log', $logContext + [
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    protected function writeEbpsLog(string $level, string $message, array $context = []): void
+    {
+        try {
+            \Log::channel('ebps')->{$level}($message, $context);
+        } catch (\Throwable $e) {
+            try {
+                \Log::{$level}($message, $context + ['ebps_log_error' => $e->getMessage()]);
+            } catch (\Throwable $ignored) {
+                error_log($message . ' ' . json_encode($context));
+            }
         }
     }
 
     protected function handleVacantLand(Request $request)
     {
-        $data = $request->all();
+        $data = $this->normalizeEbpsPayload($request->all(), 'ApplicationForVacantLand');
 
         // 1) Minimal validation (only the fields we absolutely require) // NEW
         $validationError = $this->validateRequired($data, ['BldgPrmt_TID', 'TransactionType', 'Ward', 'ToleName']);
@@ -125,134 +206,239 @@ class EbpsBuildingController extends Controller
         if ($validationError) {
             return $validationError; // returns 422
         }
-        // Keep the flat record and related building data atomic.
-        DB::beginTransaction();
-        try {
-            $this->upsertFlat($data);
+        $validationError = $this->validateIncomingPayload($data);
+        if ($validationError) {
+            return $validationError;
+        }
+        $this->upsertFlat($data);
 
-            // Main transactional upsert: building + owner
-            // 4a) Upsert building (create BIN if needed, map use_category, build geometry)
-            $building = $this->upsertBuildingFromEbps($data);                   // NEW
+        $this->processAfterResponse('ApplicationForVacantLand', $data);
 
-            // 4b) Upsert owner using SAME BIN
-            $this->upsertOwnerFromEbps($building->bin, $data);                  // NEW
+        return $this->successResponse($data, 'ApplicationForVacantLand');
+    }
 
+    protected function normalizeEbpsPayload(array $data, string $transactionType): array
+    {
+        $aliases = [
+            'BldgPrmt_TID' => ['Bldgprmt_TID', 'Bldgprmt_tid'],
+            'Bldgprmt_TID' => ['BldgPrmt_TID', 'Bldgprmt_tid'],
+            'buildingPurposeNm' => ['BuildingPurposeNm'],
+            'structureType' => ['StructureType'],
+            'Designer_Latitude' => ['DesignerLatitude'],
+            'Designer_Longitude' => ['DesignerLongitude'],
+            'contact_no' => ['ContactNo', 'Contact_No'],
+            'gender' => ['Gender'],
+            'Field_footprint' => ['FieldBldgFootPrint', 'Field_FootPrint'],
+            'RodeCode' => ['Road_Code'],
+            'SewerCode' => ['Sewer_Code'],
+            'outletConnTo' => ['OutletConnTo'],
+            'isLenWidDesign' => ['IsLenWidDesign'],
+            'IsLenGretDesign' => ['IsLenWidDesign'],
+            'IsWidGretDesign' => ['IsLenWidDesign'],
+            'IsSepticTankSealed' => ['IsSepticSealed'],
+            'septicLoc' => ['SepticLoc'],
+            'SepticTankLocationSanitation' => ['SepticLoc'],
+            'OutletPipeConnectSanitaion' => ['OutletConnTo'],
+            'OutletPipeConectionDesigner' => ['OutletConnTo'],
+            'inspectedDate' => ['InspectedDate'],
+            'citizenshipNum' => ['CitizenshipNo', 'CitizenshipNum'],
+        ];
 
-            $containmentId = $this->createContainmentAndLink($building->bin, $data);
-            DB::commit();
+        foreach ($aliases as $target => $sources) {
+            if (!array_key_exists($target, $data) || $data[$target] === null || $data[$target] === '') {
+                foreach ($sources as $source) {
+                    if (array_key_exists($source, $data) && $data[$source] !== null && $data[$source] !== '') {
+                        $data[$target] = $data[$source];
+                        break;
+                    }
+                }
+            }
         }
 
-        catch (\Throwable $e) {
-            DB::rollBack();
-            \Log::error('TX failed (building+owner)', [
-                'error'   => $e->getMessage(),
-                'payload' => $data,
-            ]);
-            throw $e;
+        $ebpsId = $data['BldgPrmt_TID'] ?? $data['Bldgprmt_TID'] ?? $data['Bldgprmt_tid'] ?? null;
+        if ($ebpsId !== null && $ebpsId !== '') {
+            $data['BldgPrmt_TID'] = $ebpsId;
+            $data['Bldgprmt_TID'] = $ebpsId;
         }
 
-        // 5) Success response                                                    // CHANGED
+        $data['TransactionType'] = $data['TransactionType'] ?? $transactionType;
+        $data['TransactionType_Nm'] = $data['TransactionType_Nm'] ?? $data['TransactionType'];
+
+        return $data;
+    }
+
+    protected function nullIfBlank($value)
+    {
+        return $value === '' ? null : $value;
+    }
+
+    protected function nullableInt($value): ?int
+    {
+        $value = $this->nullIfBlank($value);
+
+        return $value === null ? null : (int) $value;
+    }
+
+    protected function processAfterResponse(string $transactionType, array $data): void
+    {
+        ProcessEbpsInternalTablesJob::dispatch($transactionType, $data)
+            ->onConnection('database')
+            ->onQueue('ebps');
+    }
+
+    protected function successResponse(array $data, string $transactionType)
+    {
         return response()->json([
-            'success'      => true,
+            'success' => true,
             'responseCode' => '200',
-            'content'      => 'OK',
-            'received_data'=> [
-                'BldgPrmt_TID'     => data_get($data, 'BldgPrmt_TID'),
-                'ApplicationNumber'=> data_get($data, 'ApplicationNumber'),
-                'Ward'             => data_get($data, 'Ward'),
-                'TransactionType'  => data_get($data, 'TransactionType'),
-                'HouseOwnerNm'     => data_get($data, 'HouseOwnerNm'),
-                'timestamp'        => Carbon::now()->toDateTimeString(),
+            'content' => 'OK',
+            'message' => 'EBPS building data saved successfully.',
+            'transaction_type' => $transactionType,
+            'received_data' => [
+                'BldgPrmt_TID' => data_get($data, 'BldgPrmt_TID') ?? data_get($data, 'Bldgprmt_TID'),
+                'ApplicationNumber' => data_get($data, 'ApplicationNumber'),
+                'Ward' => data_get($data, 'Ward'),
+                'TransactionType' => data_get($data, 'TransactionType'),
+                'HouseOwnerNm' => data_get($data, 'HouseOwnerNm'),
+                'timestamp' => Carbon::now()->toDateTimeString(),
             ],
         ], 200);
+    }
+
+    /** Import only a building, without owners, containments or photos. */
+    public function syncBuildingFromEbps(string $transactionType, array $data): Building
+    {
+        switch ($transactionType) {
+            case 'ApplicationForVacantLand':
+                return $this->upsertBuildingFromEbps($data);
+            case 'SuperStructure':
+                return $this->upseertSSBuildingFromEBPS($data);
+            case 'Completion':
+                return $this->upsertCompletionBuildingFromEBPS($data);
+            default:
+                throw new \InvalidArgumentException("Unsupported EBPS transaction type: {$transactionType}");
+        }
+    }
+
+    public function processInternalTables(string $transactionType, array $data): void
+    {
+        DB::beginTransaction();
+        try {
+            if ($transactionType === 'ApplicationForVacantLand') {
+                $building = $this->upsertBuildingFromEbps($data);
+                $this->upsertOwnerFromEbps($building->bin, $data);
+                $this->createContainmentAndLink($building->bin, $data);
+            } elseif ($transactionType === 'SuperStructure') {
+                $building = $this->upseertSSBuildingFromEBPS($data);
+                $this->upsertOwnerFromSS($building->bin, $data);
+                $this->upsertSSContainmentFromEBPS($building->bin, $data);
+                $this->createSSContainmentInspectionAndQuestions($data);
+            } elseif ($transactionType === 'Completion') {
+                $building = $this->upsertCompletionBuildingFromEBPS($data);
+                $this->saveCompletionImagesByBin($building->bin, $data['Photos'] ?? []);
+                $this->upsertCompletionOwnerFromEBPS($building->bin, $data);
+                $this->upsertCompletionContainmentFromEBPS($building->bin, $data);
+            }
+
+            DB::commit();
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            throw $e;
+        }
     }
 
     // NEW: inserts the incoming payload into the flat table (lowercase schema/table)
     protected function insertIntoFlat(array $data): void
     {
-        DB::table('ebps_flat_table.ebps_building_info')->insert([
-            'bldgprmt_tid'     => data_get($data, 'BldgPrmt_TID'),
-            'application_number'=> data_get($data, 'ApplicationNumber'),
-            'tax_code'         => data_get($data, 'tax_code'),
-            'structure_type'   => data_get($data, 'structureType'),
-            'ward'             => data_get($data, 'Ward'),
-            'transaction_type' => data_get($data, 'TransactionType'),
-            'lat_designer'     => data_get($data, 'Designer_Latitude'),
-            'long_designer'    => data_get($data, 'Designer_Longitude'),
-            'functional_use'   => data_get($data, 'buildingPurposeNm'),
-            'owner'            => data_get($data, 'HouseOwnerNm'),
-            'floor_count'      => data_get($data, 'NoOfStorey'),
-            'location'         => data_get($data, 'ToleName'),
-            'created_at'       => Carbon::now(),
-            'updated_at'       => Carbon::now(),
-        ]);
-    }
-    protected function upsertFlat(array $data): void
-    {
-        $this->upsertLatestFlatRecord(
-            data_get($data, 'BldgPrmt_TID')
-                ?? data_get($data, 'Bldgprmt_TID')
-                ?? data_get($data, 'Bldgprmt_tid'),
+        DB::table('ebps_flat_table.ebps_building_info')->updateOrInsert(
             [
-                'transaction_type'   => data_get($data, 'TransactionType'),
+                'bldgprmt_tid' => $data['Bldgprmt_TID'] ?? null,
+            ],
+            [
+                'bldgprmt_tid' => data_get($data, 'BldgPrmt_TID'),
                 'application_number' => data_get($data, 'ApplicationNumber'),
-                'tax_code'           => data_get($data, 'tax_code'),
-                'structure_type'     => data_get($data, 'structureType'),
-                'ward'               => data_get($data, 'Ward'),
-                'lat_designer'       => data_get($data, 'Designer_Latitude'),
-                'long_designer'      => data_get($data, 'Designer_Longitude'),
-                'functional_use'     => data_get($data, 'buildingPurposeNm'),
-                'owner'              => data_get($data, 'HouseOwnerNm'),
-                'floor_count'        => data_get($data, 'NoOfStorey'),
-                'location'           => data_get($data, 'ToleName'),
+                'tax_code' => data_get($data, 'tax_code'),
+                'structure_type' => $this->resolveEbpsStructureTypeName(data_get($data, 'structureType')),
+                'ward' => data_get($data, 'Ward'),
+                'transaction_type' => data_get($data, 'TransactionType'),
+                'lat_designer' => data_get($data, 'Designer_Latitude'),
+                'long_designer' => data_get($data, 'Designer_Longitude'),
+                'functional_use' => $this->resolveEbpsFunctionalUseName(data_get($data, 'buildingPurposeNm')),
+                'owner' => data_get($data, 'HouseOwnerNm'),
+                'floor_count' => $this->nullableInt(data_get($data, 'NoOfStorey')),
+                'location' => data_get($data, 'ToleName'),
+                'created_at' => Carbon::now(),
+                'updated_at' => Carbon::now(),
             ]
         );
     }
-
-    /**
-     * Keep one latest-state flat row per EBPS permit.
-     *
-     * Vacant Land creates the row. SuperStructure and Completion update it.
-     * Null and empty values are ignored so later stages do not erase useful
-     * values received during an earlier stage.
-     */
-    protected function upsertLatestFlatRecord($ebpsId, array $values): void
+    protected function upsertFlat(array $data): void
     {
-        if ($ebpsId === null || $ebpsId === '') {
-            throw new \InvalidArgumentException('EBPS building permit ID is required.');
-        }
-
-        // Preserve valid false and 0 values, but ignore null and empty strings.
-        $values = array_filter(
-            $values,
-            static fn ($value) => $value !== null && $value !== ''
-        );
-        $values['updated_at'] = Carbon::now();
-
-        $query = DB::table('ebps_flat_table.ebps_building_info')
-            ->where('bldgprmt_tid', (string) $ebpsId);
-
-        if ($query->exists()) {
-            $query->update($values);
-            return;
-        }
-
-        DB::table('ebps_flat_table.ebps_building_info')->insert(array_merge(
+        DB::table('ebps_flat_table.ebps_building_info')->updateOrInsert(
             [
-                'bldgprmt_tid' => (string) $ebpsId,
-                'created_at'   => Carbon::now(),
+                'bldgprmt_tid' => data_get($data, 'BldgPrmt_TID'),
             ],
-            $values
-        ));
+            [
+                'application_number' => data_get($data, 'ApplicationNumber'),
+                'transaction_type' => data_get($data, 'TransactionType'),
+                'tax_code' => data_get($data, 'tax_code'),
+                'structure_type' => $this->resolveEbpsStructureTypeName(data_get($data, 'structureType')),
+                'ward' => data_get($data, 'Ward'),
+                'road_code' => data_get($data, 'RodeCode'),
+                'sewer_code' => data_get($data, 'SewerCode'),
+                'lat_designer' => data_get($data, 'Designer_Latitude'),
+                'long_designer' => data_get($data, 'Designer_Longitude'),
+                'lat_ward' => data_get($data, 'Field_Latitude'),
+                'long_ward' => data_get($data, 'Field_Longitude'),
+                'functional_use' => $this->resolveEbpsFunctionalUseName(data_get($data, 'buildingPurposeNm')),
+                'owner' => data_get($data, 'HouseOwnerNm'),
+                'floor_count' => $this->nullableInt(data_get($data, 'NoOfStorey')),
+                'location' => data_get($data, 'ToleName'),
+                'length' => data_get($data, 'SepticTankLength'),
+                'width' => data_get($data, 'SepticTankWidth'),
+                'depth' => data_get($data, 'SepticTankDepth'),
+                'ward_building_footprint' => data_get($data, 'Field_footprint'),
+                'designer_building_footprint' => data_get($data, 'Designer_footprint'),
+                'gender' => data_get($data, 'gender'),
+                'contact_no' => data_get($data, 'contact_no'),
+                'citizenship_number' => data_get($data, 'citizenshipNum'),
+                'first_chamber_length' => data_get($data, 'FirstChamberLength'),
+                'septic_tank_location' => data_get($data, 'SepticTankLocation'),
+                'septic_outlet_pipe' => data_get($data, 'SepticOutletpipe'),
+                'no_of_users' => data_get($data, 'NoOfUser'),
+                'map_sheet' => data_get($data, 'MapSheet'),
+                'land_parcel' => data_get($data, 'LandPrcl'),
+                'land_area_sq_ft' => data_get($data, 'LandAreaSqFt'),
+                'land_area_sq_m' => data_get($data, 'LandAreaSqM'),
+                'issepticsealed' => data_get($data, 'IsSepticSealed'),
+                'issepticcompartments' => data_get($data, 'IsSepticCompartments'),
+                'isseptictankdepth' => data_get($data, 'IsSepticTankDepth'),
+                'islengretdesign' => data_get($data, 'IsLenGretDesign') ?? data_get($data, 'isLenWidDesign'),
+                'iswidgretdesign' => data_get($data, 'IsWidGretDesign') ?? data_get($data, 'isLenWidDesign'),
+                'islensepticdouble' => data_get($data, 'IsLenSepticDouble'),
+                'islenwiddesign' => data_get($data, 'isLenWidDesign'),
+                'ischamberlength' => data_get($data, 'IsChamberLength'),
+                'ispipeinoutletlevel' => data_get($data, 'IsPipeInOutletLevel'),
+                'ispartwalldepth' => data_get($data, 'IsPartWallDepth'),
+                'isinnoutletsection' => data_get($data, 'IsInNOutLetSection'),
+                'outlet_conn_to' => data_get($data, 'outletConnTo'),
+                'septic_loc' => data_get($data, 'septicLoc'),
+                'inspecteddate' => data_get($data, 'inspectedDate'),
+                'bldg_approve_date' => data_get($data, 'BldgApproveDate'),
+                'submitted_at' => data_get($data, 'BldgApproveDate'),
+                'updated_at' => Carbon::now(),
+                'created_at' => Carbon::now(),
+            ]
+        );
     }
     // NEW: upserts a row in building_info.buildings using EBPS payload
     protected function upsertBuildingFromEbps(array $data): Building
     {
-        $ebpsId  = (string) data_get($data, 'BldgPrmt_TID');
-        $ward    = data_get($data, 'Ward');
-        $locality= data_get($data, 'ToleName');
+        $ebpsId = (string) data_get($data, 'BldgPrmt_TID');
+        $ward = data_get($data, 'Ward');
+        $locality = data_get($data, 'ToleName');
         $taxCode = data_get($data, 'tax_code');
-        $floors  = data_get($data, 'NoOfStorey');
+        $floors = $this->nullableInt(data_get($data, 'NoOfStorey'));
 
         $transactionType = (string) data_get($data, 'TransactionType'); // e.g. "Application for Vacant Land"
         $constructionStatus = null;
@@ -263,33 +449,40 @@ class EbpsBuildingController extends Controller
             // For "Application for Vacant Land" -> "Vacant Land"
         }
 
+        $functionalUseId = $this->resolveEbpsFunctionalUseId(data_get($data, 'buildingPurposeNm'));
+        $structureTypeId = $this->resolveEbpsStructureTypeId(data_get($data, 'structureType'));
+
         // Map "Residential" -> use_category_id (case-insensitive)               // CHANGED
         $useCategoryName = (string) data_get($data, 'buildingPurposeNm');
-        $useCategoryId   = $this->resolveUseCategoryIdByName($useCategoryName);  // NEW
+        $useCategoryId = $this->resolveUseCategoryIdByName($useCategoryName);  // NEW
 
         // Convert lon/lat point to a small MultiPolygon (0.5 m buffer)          // CHANGED
         $lon = is_null(data_get($data, 'Designer_Longitude')) ? null : (float) data_get($data, 'Designer_Longitude');
-        $lat = is_null(data_get($data, 'Designer_Latitude'))  ? null : (float) data_get($data, 'Designer_Latitude');
+        $lat = is_null(data_get($data, 'Designer_Latitude')) ? null : (float) data_get($data, 'Designer_Latitude');
         $geomExpr = $this->buildMultiPolygonFromPoint($lon, $lat);               // NEW (returns DB::raw(...) or null)
 
         // Fetch by ebps_id or create new
-        $building = Building::where('ebps_id', $ebpsId)->first();
+        $building = Building::withTrashed()->where('ebps_id', $ebpsId)->first();
         if (!$building) {
             $building = new Building();
-
-            // Robust BIN generation                                             // CHANGED
-            $maxBIN  = Building::max('bin'); // 'B000123' or null
-            $numeric = (int) preg_replace('/\D/', '', $maxBIN ?? '0');
-            $building->bin = 'B' . sprintf('%06d', $numeric + 1);
+            $building->bin = $this->nextBuildingBin();
+        } elseif ($building->trashed()) {
+            $building->restore();
         }
 
-        $building->ebps_id        = $ebpsId;
-        $building->ward           = $ward;
+        $building->ebps_id = $ebpsId;
+        $building->ward = $ward;
         $building->house_locality = $locality;
-        $building->tax_code       = $taxCode;
-        $building->floor_count    = $floors;
+        $building->tax_code = $taxCode;
+        $building->floor_count = $floors;
         $building->construction_status = $constructionStatus;
 
+        if ($functionalUseId) {
+            $building->functional_use_id = $functionalUseId;
+        }
+        if ($structureTypeId) {
+            $building->structure_type_id = $structureTypeId;
+        }
         if ($useCategoryId) {
             $building->use_category_id = $useCategoryId;
         }
@@ -305,11 +498,168 @@ class EbpsBuildingController extends Controller
     // NEW: resolve use_category id from its name (case-insensitive)
     protected function resolveUseCategoryIdByName(?string $name): ?int
     {
-        if (!$name) return null;
+        if (!$name)
+            return null;
 
         return UseCategory::query()
             ->whereRaw('LOWER(name) = LOWER(?)', [$name])
             ->value('id');
+    }
+
+    protected function resolveEbpsFunctionalUseName(?string $buildingPurposeName): ?string
+    {
+        $candidates = $this->ebpsFunctionalUseCandidates($buildingPurposeName);
+
+        foreach ($candidates as $candidate) {
+            $exists = FunctionalUse::query()
+                ->whereRaw('LOWER(name) = LOWER(?)', [$candidate])
+                ->exists();
+
+            if ($exists) {
+                return $candidate;
+            }
+        }
+
+        return $candidates[0] ?? null;
+    }
+
+    protected function resolveEbpsFunctionalUseId(?string $buildingPurposeName): ?int
+    {
+        foreach ($this->ebpsFunctionalUseCandidates($buildingPurposeName) as $candidate) {
+            $id = FunctionalUse::query()
+                ->whereRaw('LOWER(name) = LOWER(?)', [$candidate])
+                ->value('id');
+
+            if ($id) {
+                return $id;
+            }
+        }
+
+        return null;
+    }
+
+    protected function ebpsFunctionalUseCandidates(?string $buildingPurposeName): array
+    {
+        if (!$buildingPurposeName) {
+            return [];
+        }
+
+        $normalized = (string) Str::of($buildingPurposeName)
+            ->lower()
+            ->replaceMatches('/\s+/', ' ')
+            ->trim();
+
+        $map = [
+            'commercial and residential' => [
+                'Mixed',
+                'Mixed (Residential, Commercial, Office uses)',
+            ],
+
+            'residential' => [
+                'Residential',
+            ],
+
+            'commercial' => [
+                'Commercial',
+            ],
+
+            'apartment' => [
+                'Residential',
+            ],
+
+            'hotel' => [
+                'Commercial',
+            ],
+
+            'institutional/organization' => [
+                'Recreational Institution',
+                'Social Institution',
+                'Cultural and Religious',
+                'Financial Institution',
+            ],
+
+            'school/college' => [
+                'Educational',
+            ],
+
+            'university' => [
+                'Educational',
+            ],
+
+            'government or semi government' => [
+                'Public Institution',
+                'Government Institution',
+            ],
+
+            'hospital/nursing home' => [
+                'Health Institution',
+            ],
+
+            'industry' => [
+                'Industrial',
+            ],
+        ];
+
+        return $map[$normalized] ?? [trim($buildingPurposeName)];
+    }
+
+    protected function resolveEbpsStructureTypeName(?string $sourceStructureType): ?string
+    {
+        $candidates = $this->ebpsStructureTypeCandidates($sourceStructureType);
+
+        foreach ($candidates as $candidate) {
+            $exists = StructureType::query()
+                ->whereRaw('LOWER(type) = LOWER(?)', [$candidate])
+                ->exists();
+
+            if ($exists) {
+                return $candidate;
+            }
+        }
+
+        return $candidates[0] ?? null;
+    }
+
+    protected function resolveEbpsStructureTypeId(?string $sourceStructureType): ?int
+    {
+        foreach ($this->ebpsStructureTypeCandidates($sourceStructureType) as $candidate) {
+            $id = StructureType::query()
+                ->whereRaw('LOWER(type) = LOWER(?)', [$candidate])
+                ->value('id');
+
+            if ($id) {
+                return $id;
+            }
+        }
+
+        return null;
+    }
+
+    protected function ebpsStructureTypeCandidates(?string $sourceStructureType): array
+    {
+        if (!$sourceStructureType) {
+            return [];
+        }
+
+        $normalized = (string) Str::of($sourceStructureType)
+            ->lower()
+            ->replaceMatches('/\s+/', ' ')
+            ->trim();
+
+        $map = [
+            'rcc frame structure' => ['RCC Framed', 'RCC framed'],
+            'rcc framed structure' => ['RCC Framed', 'RCC framed'],
+            'rcc framed' => ['RCC Framed', 'RCC framed'],
+            'load bearing' => [
+                'Load Bearing with Cement Mortar',
+                'Load Bearing with Mud-Lime Mortar',
+                'Load bearing',
+            ],
+            'steel' => ['Steel Structure'],
+            'steel structure' => ['Steel Structure'],
+        ];
+
+        return $map[$normalized] ?? [trim($sourceStructureType)];
     }
 
     // NEW: build a tiny MultiPolygon from lon/lat point; returns DB::raw(...) or null
@@ -322,8 +672,26 @@ class EbpsBuildingController extends Controller
         // Buffer as geography to use meters, cast back to geometry, then ST_Multi to ensure MultiPolygon
         return DB::raw(sprintf(
             "ST_Multi((ST_Buffer(ST_SetSRID(ST_Point(%F,%F),4326)::geography, 0.5))::geometry)",
-            $lon, $lat
+            $lon,
+            $lat
         ));
+    }
+
+    private function nextBuildingBin(): string
+    {
+        $next = DB::table(DB::raw('building_info.buildings'))
+            ->selectRaw("COALESCE(MAX(NULLIF(REGEXP_REPLACE(bin,'\\D','','g'),'')::int),0) + 1 AS n")
+            ->value('n');
+
+        do {
+            $bin = 'B' . $next;
+            $exists = DB::table('building_info.buildings')
+                ->whereRaw('LOWER(bin) = LOWER(?)', [$bin])
+                ->exists();
+            $next++;
+        } while ($exists);
+
+        return $bin;
     }
 
     // NEW: upsert owner in building_info.owners using same BIN as building
@@ -332,46 +700,27 @@ class EbpsBuildingController extends Controller
 
         $rawOwner = data_get($data, 'HouseOwnerNm');
         $rawGender = data_get($data, 'gender');
-        $rawPhone  = data_get($data, 'contact_no');
-        $rawNid    = data_get($data, 'citizenshipNum');
+        $rawPhone = data_get($data, 'contact_no');
+        $rawNid = data_get($data, 'citizenshipNum');
 
         if (is_array($rawOwner)) {
             $ownerName = implode(', ', array_filter($rawOwner));
         } else {
-            $parts = array_map('trim', explode(',', (string)$rawOwner));
+            $parts = array_map('trim', explode(',', (string) $rawOwner));
             $ownerName = implode(', ', array_filter($parts));
         }
         $normalize = function ($value) {
             if (is_array($value)) {
-                $value = implode(', ', array_filter($value));
-            } else {
-                $parts = array_map('trim', explode(',', (string) $value));
-                $value = implode(', ', array_filter($parts));
+                return implode(', ', array_filter($value));
             }
 
-            return trim($value) === '' ? null : $value;
+            $parts = array_map('trim', explode(',', (string) $value));
+            return implode(', ', array_filter($parts));
         };
-        // owner_contact is a bigint column, so it cannot store a comma-separated
-        // list when multiple owners share the same phone number. Keep the first
-        // numeric phone value and ignore blank/non-numeric values.
-        $normalizeBigInt = function ($value): ?string {
-            $values = is_array($value)
-                ? $value
-                : explode(',', (string) $value);
-
-            foreach ($values as $candidate) {
-                $candidate = trim((string) $candidate);
-                if ($candidate !== '' && ctype_digit($candidate)) {
-                    return $candidate;
-                }
-            }
-
-            return null;
-        };
-        $ownerName   = data_get($data, 'HouseOwnerNm');
+        $ownerName = data_get($data, 'HouseOwnerNm');
         $ownerGender = $normalize($rawGender);
-        $ownerPhone  = $normalizeBigInt($rawPhone);
-        $nid         = $normalize($rawNid);
+        $ownerPhone = $normalize($rawPhone);
+        $nid = $normalize($rawNid);
 
         // If there’s an owners model, use it; otherwise, raw table insert/update
         // Here we use raw table to avoid guessing your Eloquent model name.
@@ -385,21 +734,21 @@ class EbpsBuildingController extends Controller
 
         if ($exists) {
             DB::table('building_info.owners')->where('bin', $bin)->update([ // CHANGED
-                'owner_name'   => $ownerName,
+                'owner_name' => $ownerName,
                 'owner_gender' => $ownerGender,
-                'owner_contact'=> $ownerPhone,
-                'nid'          => $nid,
-                'updated_at'   => $now,
+                'owner_contact' => $ownerPhone,
+                'nid' => $nid,
+                'updated_at' => $now,
             ]);
         } else {
             DB::table('building_info.owners')->insert([                    // NEW
-                'bin'          => $bin,
-                'owner_name'   => $ownerName,
+                'bin' => $bin,
+                'owner_name' => $ownerName,
                 'owner_gender' => $ownerGender,
-                'owner_contact'=> $ownerPhone,
-                'nid'          => $nid,
-                'created_at'   => $now,
-                'updated_at'   => $now,
+                'owner_contact' => $ownerPhone,
+                'nid' => $nid,
+                'created_at' => $now,
+                'updated_at' => $now,
             ]);
         }
     }
@@ -428,9 +777,10 @@ class EbpsBuildingController extends Controller
 
     private function mapOutletPipeToContainmentTypeLabel(?string $outlet): ?string
     {
-        $v = strtolower(trim((string)$outlet));
+        $v = strtolower(trim((string) $outlet));
 
-        if ($v === '' ) return null;
+        if ($v === '')
+            return null;
 
         // normalize common variants
         $v = str_replace(['sewer network', 'sewer'], 'sewer network', $v);
@@ -438,15 +788,16 @@ class EbpsBuildingController extends Controller
 
         return match (true) {
             str_contains($v, 'sewer network') => 'Septic Tank connected to Sewer Network',
-            str_contains($v, 'soak pit')      => 'Septic Tank connected to Soak Pit',
+            str_contains($v, 'soak pit') => 'Septic Tank connected to Soak Pit',
             $v === 'none' || str_contains($v, 'without') || str_contains($v, 'no outlet')
-                                            => 'Septic Tank without Outlet Connection',
-            default                            => null, // unknown -> leave null (or choose "Unknown Outlet Connection")
+            => 'Septic Tank without Outlet Connection',
+            default => null, // unknown -> leave null (or choose "Unknown Outlet Connection")
         };
     }
     private function getContainmentTypeIdByLabel(?string $label): ?int
     {
-        if (!$label) return null;
+        if (!$label)
+            return null;
 
         return DB::table('fsm.containment_types')
             ->where('type', $label)
@@ -461,15 +812,14 @@ class EbpsBuildingController extends Controller
             is_null(data_get($data, 'SepticTankWidth')) &&
             is_null(data_get($data, 'SepticTankDepth')) &&
             is_null(data_get($data, 'SepticTankLocation'))
-        )
-        {
+        ) {
             return null;
         }
 
         $mappedLocation = $this->mapContainmentLocation(data_get($data, 'SepticTankLocation'));
         $outletLabel = $this->mapOutletPipeToContainmentTypeLabel(data_get($data, 'SepticOutletpipe'));
-        $typeId      = $this->getContainmentTypeIdByLabel($outletLabel);
-        $now            = now();
+        $typeId = $this->getContainmentTypeIdByLabel($outletLabel);
+        $now = now();
 
         // 🔹 Check if this BIN already has a containment link
         $existingLink = DB::table('building_info.build_contains')
@@ -483,12 +833,12 @@ class EbpsBuildingController extends Controller
             DB::table('fsm.containments')
                 ->where('id', $containmentId)
                 ->update([
-                    'type_id'      => $typeId,  
-                    'location'    => $mappedLocation,
+                    'type_id' => $typeId,
+                    'location' => $mappedLocation,
                     'tank_length' => data_get($data, 'SepticTankLength'),
-                    'tank_width'  => data_get($data, 'SepticTankWidth'),
-                    'depth'       => data_get($data, 'SepticTankDepth'),
-                    'updated_at'  => $now,
+                    'tank_width' => data_get($data, 'SepticTankWidth'),
+                    'depth' => data_get($data, 'SepticTankDepth'),
+                    'updated_at' => $now,
                 ]);
 
             return $containmentId;
@@ -498,21 +848,21 @@ class EbpsBuildingController extends Controller
         $containmentId = $this->nextContainmentId();
 
         DB::table('fsm.containments')->insert([
-            'id'          => $containmentId,
-            'type_id'      => $typeId,  
-            'location'    => $mappedLocation,
+            'id' => $containmentId,
+            'type_id' => $typeId,
+            'location' => $mappedLocation,
             'tank_length' => data_get($data, 'SepticTankLength'),
-            'tank_width'  => data_get($data, 'SepticTankWidth'),
-            'depth'       => data_get($data, 'SepticTankDepth'),
-            'created_at'  => $now,
-            'updated_at'  => $now,
+            'tank_width' => data_get($data, 'SepticTankWidth'),
+            'depth' => data_get($data, 'SepticTankDepth'),
+            'created_at' => $now,
+            'updated_at' => $now,
         ]);
 
         DB::table('building_info.build_contains')->insert([
-            'bin'            => $bin,
+            'bin' => $bin,
             'containment_id' => $containmentId,
-            'created_at'     => $now,
-            'updated_at'     => $now,
+            'created_at' => $now,
+            'updated_at' => $now,
         ]);
 
         return $containmentId;
@@ -528,7 +878,8 @@ class EbpsBuildingController extends Controller
     }
 
     // NEW: tiny validator for required keys; returns JSON 422 or null
-    protected function validateRequired(array $data, array $requiredKeys){
+    protected function validateRequired(array $data, array $requiredKeys)
+    {
         $missing = [];
         foreach ($requiredKeys as $key) {
             if (data_get($data, $key) === null || data_get($data, $key) === '') {
@@ -537,168 +888,258 @@ class EbpsBuildingController extends Controller
         }
         if (!empty($missing)) {
             return response()->json([
-                'success'      => false,
+                'success' => false,
                 'responseCode' => '422',
-                'error_code'   => 'VALIDATION_ERROR',
-                'error_details'=> 'Missing required fields: ' . implode(', ', $missing)
+                'error_code' => 'VALIDATION_ERROR',
+                'error_details' => 'Missing required fields: ' . implode(', ', $missing)
             ], 422);
         }
         return null;
     }
 
-     // Super Structuture.
-    protected function handleSuperStructure( Request $request)
+    protected function validateIncomingPayload(array $data)
+    {
+        $errors = [];
+
+        foreach ($data as $key => $value) {
+            if ($this->containsTemplatePlaceholder($value)) {
+                $errors[$key][] = 'Template placeholder values are not allowed.';
+            }
+        }
+
+        $numericFields = [
+            'BldgPrmt_TID',
+            'Bldgprmt_TID',
+            'Bldgprmt_tid',
+            'NoOfStorey',
+            'LandAreaSqFt',
+            'LandAreaSqM',
+            'NoOfUser',
+            'SepticTankLength',
+            'SepticTankDepth',
+            'SepticTankWidth',
+            'FirstChamberLength',
+            'Designer_Latitude',
+            'Designer_Longitude',
+            'Field_Latitude',
+            'Field_Longitude',
+        ];
+
+        foreach ($numericFields as $field) {
+            $value = data_get($data, $field);
+            if ($value === null || $value === '') {
+                continue;
+            }
+
+            if (!is_numeric(trim((string) $value))) {
+                $errors[$field][] = 'Must be numeric.';
+            }
+        }
+
+        foreach (['BldgPrmt_TID', 'Bldgprmt_TID', 'Bldgprmt_tid'] as $field) {
+            $value = data_get($data, $field);
+            if ($value !== null && $value !== '' && !preg_match('/^\d+$/', trim((string) $value))) {
+                $errors[$field][] = 'Must contain digits only.';
+            }
+        }
+
+        foreach (['ApplicationNumber', 'tax_code'] as $field) {
+            $value = data_get($data, $field);
+            if (is_string($value) && preg_match('/\{\{.*?\}\}/', $value)) {
+                $errors[$field][] = 'Must not contain placeholders.';
+            }
+        }
+
+        if (!empty($errors)) {
+            return response()->json([
+                'success' => false,
+                'responseCode' => '422',
+                'error_code' => 'VALIDATION_ERROR',
+                'message' => 'Invalid EBPS payload. Flat table was not updated.',
+                'errors' => $errors,
+            ], 422);
+        }
+
+        return null;
+    }
+
+    protected function containsTemplatePlaceholder($value): bool
+    {
+        if (is_array($value)) {
+            foreach ($value as $item) {
+                if ($this->containsTemplatePlaceholder($item)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return is_string($value) && preg_match('/\{\{.*?\}\}/', $value) === 1;
+    }
+
+    // Super Structuture.
+    protected function handleSuperStructure(Request $request)
     {
         try {
-            $data = $request->all();
+            $data = $this->normalizeEbpsPayload($request->all(), 'SuperStructure');
 
             $buildingPermitId = data_get($data, 'Bldgprmt_TID')
-            ?? data_get($data, 'BldgPrmt_TID');
+                ?? data_get($data, 'BldgPrmt_TID');
 
             // Add buildingPermitId into data if needed
             $data['Bldgprmt_TID'] = $buildingPermitId;
 
+            $validationError = $this->validateRequired($data, ['Bldgprmt_TID']);
+            if ($validationError) {
+                return $validationError;
+            }
+            $validationError = $this->validateIncomingPayload($data);
+            if ($validationError) {
+                return $validationError;
+            }
 
             $this->insertSSdataInFlatTable($data);
 
-            /* Update in Building */
-            $building = $this->upseertSSBuildingFromEBPS($data);
-            /* Update in Owner */
-            $this->upsertOwnerFromSS($building->bin, $data);
-            /* Update in Containment */
-            $this->upsertSSContainmentFromEBPS($building->bin, $data);
-            /* dd('BUILDING FROM SS', [
-                'ebps_id' => $building->ebps_id,
-                'bin'     => $building->bin,
-            ]); */
-            /* Insert in Containment_inspection, question */
-            $this->createSSContainmentInspectionAndQuestions($data);
+            $this->processAfterResponse('SuperStructure', $data);
 
-            return response()->json([
-                'success' => true,
-                'message' => 'Super Structure data saved successfully'
-            ], 200);
+            return $this->successResponse($data, 'SuperStructure');
 
         } catch (\Throwable $e) {
-            \Log::error('Failed inserting SS flat table data', [
+            \Log::channel('ebps')->error('Failed inserting SS flat table data', [
                 'ebps_id' => $buildingPermitId,
-                'error'   => $e->getMessage(),
+                'error' => $e->getMessage(),
             ]);
 
             return response()->json([
                 'success' => false,
+                'responseCode' => '500',
+                'error_code' => 'EXCEPTION',
                 'message' => 'Failed to insert Super Structure data',
-                'error'   => $e->getMessage()
+                'error_details' => $e->getMessage(),
             ], 500);
         }
     }
 
     protected function insertSSdataInFlatTable(array $data)
     {
-        $ebpsId = $data['Bldgprmt_TID']
-            ?? $data['BldgPrmt_TID']
-            ?? $data['Bldgprmt_tid']
-            ?? null;
+        DB::table('ebps_flat_table.ebps_building_info')->updateOrInsert(
+            [
+                'bldgprmt_tid' => $data['Bldgprmt_TID'] ?? null,
+            ],
+            [
+                'bldgprmt_tid' => $data['Bldgprmt_TID'] ?? null,
+                'transaction_type' => $data['TransactionType_Nm'] ?? null,
+                'road_code' => $data['RodeCode'] ?? null,
+                'application_number' => $data['ApplicationNumber'] ?? null,
+                'structure_type' => $this->resolveEbpsStructureTypeName(data_get($data, 'structureType')),
+                'sewer_code' => $data['SewerCode'] ?? null,
+                'ward' => data_get($data, 'Ward'),
+                'location' => data_get($data, 'ToleName'),
+                'map_sheet' => data_get($data, 'MapSheet'),
+                'land_parcel' => data_get($data, 'LandPrcl'),
+                'land_area_sq_ft' => data_get($data, 'LandAreaSqFt'),
+                'land_area_sq_m' => data_get($data, 'LandAreaSqM'),
 
-        // Update the flat row created during the Vacant Land stage.
-        $this->upsertLatestFlatRecord($ebpsId, [
-            'transaction_type'    => $data['TransactionType_Nm'] ?? null,
-            'road_code'           => $data['RodeCode'] ?? null,
-            'application_number'  => $data['ApplicationNumber'] ?? null,
-            'sewer_code'          => $data['SewerCode'] ?? null,
+                // septic outlet info
+                'outlet_pipe_connect_designer' => $data['OutletPipeConectionDesigner'] ?? null,
+                'outlet_pipe_connect_sanitation' => $data['OutletPipeConnectSanitaion'] ?? null,
 
-            // septic outlet info
-            'outlet_pipe_connect_designer'   => $data['OutletPipeConectionDesigner'] ?? null,
-            'outlet_pipe_connect_sanitation' => $data['OutletPipeConnectSanitaion'] ?? null,
+                // septic dimensions (numeric(10,2))
+                'length' => isset($data['SepticTankLength']) ? (float) $data['SepticTankLength'] : null,
+                'width' => isset($data['SepticTankWidth']) ? (float) $data['SepticTankWidth'] : null,
+                'depth' => isset($data['SepticTankDepth']) ? (float) $data['SepticTankDepth'] : null,
 
-            // septic dimensions (numeric(10,2))
-            'length'             => isset($data['SepticTankLength']) ? (float) $data['SepticTankLength'] : null,
-            'width'              => isset($data['SepticTankWidth']) ? (float) $data['SepticTankWidth'] : null,
-            'depth'              => isset($data['SepticTankDepth']) ? (float) $data['SepticTankDepth'] : null,
+                // date (Postgres will accept null or proper date)
+                'construction_date' => $data['Construction_Date'] ?? null,
 
-            // date (Postgres will accept null or proper date)
-            'construction_date'  => $data['Construction_Date'] ?? null,
+                // functional use
+                'functional_use' => $this->resolveEbpsFunctionalUseName(data_get($data, 'buildingPurposeNm')),
 
-            // functional use
-            'functional_use'     => $data['buildingPurposeNm'] ?? null,
+                // designer location (numeric(10,6) in DB)
+                'lat_designer' => isset($data['Designer_Latitude'])
+                    ? (float) trim($data['Designer_Latitude'])
+                    : null,
+                'long_designer' => isset($data['Designer_Longitude'])
+                    ? (float) trim($data['Designer_Longitude'])
+                    : null,
 
-            // designer location (numeric(10,6) in DB)
-            'lat_designer'       => isset($data['Designer_Latitude'])
-                                    ? (float) trim($data['Designer_Latitude'])
-                                    : null,
-            'long_designer'      => isset($data['Designer_Longitude'])
-                                    ? (float) trim($data['Designer_Longitude'])
-                                    : null,
+                // footprints (jsonb) – Laravel will send as text; Postgres will cast if it's valid JSON
+                'lat_ward' => data_get($data, 'Field_Latitude'),
+                'long_ward' => data_get($data, 'Field_Longitude'),
+                'ward_building_footprint' => $data['Field_footprint'] ?? null,
+                'designer_building_footprint' => $data['Designer_footprint'] ?? null,
 
-            // footprints (jsonb) – Laravel will send as text; Postgres will cast if it's valid JSON
-            'ward_building_footprint'     => !empty($data['Field_footprint'])
-                                                ? $data['Field_footprint']
-                                                : null,
-            'designer_building_footprint' => !empty($data['Designer_footprint'])
-                                                ? $data['Designer_footprint']
-                                                : null,
+                // owner/contact
+                'owner' => $data['HouseOwnerNm'] ?? null,
+                'gender' => isset($data['gender']) ? trim($data['gender']) : null,
+                'contact_no' => $data['contact_no'] ?? null,
+                'citizenship_number' => data_get($data, 'citizenshipNum'),
+                'floor_count' => $this->nullableInt(data_get($data, 'NoOfStorey')),
+                'first_chamber_length' => data_get($data, 'FirstChamberLength'),
+                'septic_tank_location' => data_get($data, 'SepticTankLocation'),
+                'septic_outlet_pipe' => data_get($data, 'SepticOutletpipe'),
+                'no_of_users' => data_get($data, 'NoOfUser'),
 
-            // owner/contact
-            'owner'        => $data['HouseOwnerNm'] ?? null,
-            'gender'       => isset($data['gender']) ? trim($data['gender']) : null,
-            'contact_no'   => $data['contact_no'] ?? null,
-            'floor_count'  => isset($data['NoOfStorey']) ? (int) $data['NoOfStorey'] : null,
+                // septic design flags (booleans)
+                'issepticsealed' => $data['IsSepticSealed'] ?? null,
+                'issepticcompartments' => $data['IsSepticCompartments'] ?? null,
+                'isseptictankdepth' => $data['IsSepticTankDepth'] ?? null,
+                'islengretdesign' => $data['IsLenGretDesign'] ?? data_get($data, 'isLenWidDesign'),
+                'iswidgretdesign' => $data['IsWidGretDesign'] ?? data_get($data, 'isLenWidDesign'),
+                'islensepticdouble' => $data['IsLenSepticDouble'] ?? null,
+                'islenwiddesign' => data_get($data, 'isLenWidDesign'),
+                'ischamberlength' => $data['IsChamberLength'] ?? null,
+                'ispipeinoutletlevel' => $data['IsPipeInOutletLevel'] ?? null,
+                'ispartwalldepth' => $data['IsPartWallDepth'] ?? null,
+                'isinnoutletsection' => $data['IsInNOutLetSection'] ?? null,
+                'isseptictanksealed' => $data['IsSepticTankSealed'] ?? null,
+                'isinletnoutletsection' => $data['IsInletNOutletSection'] ?? null,
+                'outlet_conn_to' => data_get($data, 'outletConnTo'),
+                'septic_loc' => data_get($data, 'septicLoc'),
 
-            // septic design flags (booleans)
-            'issepticsealed'       => $data['IsSepticSealed'] ?? null,
-            'issepticcompartments' => $data['IsSepticCompartments'] ?? null,
-            'isseptictankdepth'    => $data['IsSepticTankDepth'] ?? null,
-            'islengretdesign'      => $data['IsLenGretDesign'] ?? null,
-            'iswidgretdesign'      => $data['IsWidGretDesign'] ?? null,
-            'islensepticdouble'    => $data['IsLenSepticDouble'] ?? null,
-            'ischamberlength'      => $data['IsChamberLength'] ?? null,
-            'ispipeinoutletlevel'  => $data['IsPipeInOutletLevel'] ?? null,
-            'ispartwalldepth'      => $data['IsPartWallDepth'] ?? null,
-            'isinnoutletsection'   => $data['IsInNOutLetSection'] ?? null,
-            'isseptictanksealed'   => $data['IsSepticTankSealed'] ?? null,
-            'isinletnoutletsection'=> $data['IsInletNOutletSection'] ?? null,
+                // inspection date
+                'inspecteddate' => $data['inspectedDate'] ?? null,
+                'bldg_approve_date' => data_get($data, 'BldgApproveDate'),
+                'submitted_at' => data_get($data, 'BldgApproveDate'),
 
-            // inspection date
-            'inspecteddate'        => $data['inspectedDate'] ?? null,
-        ]);
+                // timestamps
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]
+        );
     }
 
-    protected function upseertSSBuildingFromEBPS(array $data){
+    protected function upseertSSBuildingFromEBPS(array $data)
+    {
 
         $ebpsId = (string) (
-        data_get($data, 'Bldgprmt_TID') ??
-        data_get($data, 'BldgPrmt_TID')
+            data_get($data, 'Bldgprmt_TID') ??
+            data_get($data, 'BldgPrmt_TID')
         );
 
         if ($ebpsId === '') {
             throw new \InvalidArgumentException('Bldgprmt_TID (EBPS ID) is required for Super Structure.');
         }
-        $transactionType = (string) data_get($data, 'TransactionType'); // e.g. "Application for Vacant Land"
         $constructionStatus = 'Super Structure';
 
-        if (!empty($transactionType)) {
-            // strips the leading "Application for "
-            $constructionStatus = Str::replaceFirst('ApplicationFor', '', $transactionType);
-            // For "Application for Vacant Land" -> "Vacant Land"
-        }
 
-
-        $building = Building::where('ebps_id', $ebpsId)->first();
+        $building = Building::withTrashed()->where('ebps_id', $ebpsId)->first();
         // ---------------- CASE 1: Not found → create new building + BIN ----------------
         if (!$building) {
             $building = new Building();
 
             // Generate next BIN (e.g. B000123 → B000124)
-            $maxBIN  = Building::max('bin'); // 'B000123' or null
-            $numeric = (int) preg_replace('/\D/', '', $maxBIN ?? '0');
-            $building->bin = 'B' . sprintf('%06d', $numeric + 1);
+            $building->bin = $this->nextBuildingBin();
 
             $building->ebps_id = $ebpsId;
+        } elseif ($building->trashed()) {
+            $building->restore();
         }
 
         $building->ebps_id = $ebpsId;
         $building->construction_status = $constructionStatus;
-        $ward     = data_get($data, 'Ward');
+        $ward = data_get($data, 'Ward');
         $locality = data_get($data, 'ToleName');
 
         if (!is_null($ward)) {
@@ -711,10 +1152,19 @@ class EbpsBuildingController extends Controller
         if (!is_null($taxCode)) {
             $building->tax_code = $taxCode;
         }
-        $floors = data_get($data, 'NoOfStorey');
+        $floors = $this->nullableInt(data_get($data, 'NoOfStorey'));
         if (!is_null($floors)) {
             $building->floor_count = (int) $floors; // "4" → 4
         }
+        $functionalUseId = $this->resolveEbpsFunctionalUseId(data_get($data, 'buildingPurposeNm'));
+        if ($functionalUseId) {
+            $building->functional_use_id = $functionalUseId;
+        }
+        $structureTypeId = $this->resolveEbpsStructureTypeId(data_get($data, 'structureType'));
+        if ($structureTypeId) {
+            $building->structure_type_id = $structureTypeId;
+        }
+
         // Use category ("Residential", etc.)
         $useCategoryName = (string) data_get($data, 'buildingPurposeNm'); // Residential
         if (!empty($useCategoryName)) {
@@ -726,18 +1176,18 @@ class EbpsBuildingController extends Controller
 
         //prefer field footprint over designer footprint
         $footprintJson = data_get($data, 'Field_footprint')
-        ?: data_get($data, 'Designer_footprint');
+            ?: data_get($data, 'Designer_footprint');
 
         $geomExpr = $this->buildMultiPolygonFromFootprint($footprintJson);
 
         if ($geomExpr) {
 
-        $building->geom = $geomExpr;
-         }
+            $building->geom = $geomExpr;
+        }
 
-         $building->save();
+        $building->save();
 
-    return $building;
+        return $building;
     }
 
     protected function buildMultiPolygonFromFootprint(?string $footprintJson)
@@ -778,7 +1228,7 @@ class EbpsBuildingController extends Controller
 
         // Ensure polygon is closed (first point = last point)
         $first = $coords[0];
-        $last  = $coords[count($coords) - 1];
+        $last = $coords[count($coords) - 1];
 
         if ($first['lat'] !== $last['lat'] || $first['lon'] !== $last['lon']) {
             $coords[] = $first;
@@ -786,7 +1236,7 @@ class EbpsBuildingController extends Controller
 
         // Build WKT: POLYGON((lon lat, lon lat, ...))
         $wktCoords = implode(',', array_map(
-            fn ($c) => $c['lon'] . ' ' . $c['lat'],
+            fn($c) => $c['lon'] . ' ' . $c['lat'],
             $coords
         ));
 
@@ -798,143 +1248,144 @@ class EbpsBuildingController extends Controller
 
     protected function upsertOwnerFromSS(string $bin, array $data): void
     {
-         $normalize = function ($value) {
-        if (is_array($value)) {
-            return implode(', ', array_filter(array_map('trim', $value)));
-        }
+        $normalize = function ($value) {
+            if (is_array($value)) {
+                return implode(', ', array_filter(array_map('trim', $value)));
+            }
 
-        $parts = array_map('trim', explode(',', (string)$value));
-        return implode(', ', array_filter($parts));
+            $parts = array_map('trim', explode(',', (string) $value));
+            return implode(', ', array_filter($parts));
         };
 
-        $ownerName   = $normalize(data_get($data, 'HouseOwnerNm'));   // supports multiple
+        $ownerName = $normalize(data_get($data, 'HouseOwnerNm'));   // supports multiple
         $ownerGender = $normalize(data_get($data, 'gender'));         // supports multiple
-        $phone       = $normalize(data_get($data, 'contact_no'));     // supports multiple
+        $phone = $normalize(data_get($data, 'contact_no'));     // supports multiple
 
-        $now         = now();
+        $now = now();
 
         // Check if an owner already exists for this BIN (active row)
-        $query  = DB::table('building_info.owners')->where('bin', $bin);
+        $query = DB::table('building_info.owners')->where('bin', $bin);
         $exists = $query->whereNull('deleted_at')->exists();   // if you use soft deletes
 
         if ($exists) {
             $query->update([
-                'owner_name'    => $ownerName,
-                'owner_gender'  => $ownerGender,
+                'owner_name' => $ownerName,
+                'owner_gender' => $ownerGender,
                 'owner_contact' => $phone,
-                'updated_at'    => $now,
+                'updated_at' => $now,
             ]);
         } else {
-            
+
             DB::table('building_info.owners')->insert([
-                'bin'           => $bin,
-                'owner_name'    => $ownerName,
-                'owner_gender'  => $ownerGender,
+                'bin' => $bin,
+                'owner_name' => $ownerName,
+                'owner_gender' => $ownerGender,
                 'owner_contact' => $phone,
                 // add nid or other fields if you have them in payload
-                'created_at'    => $now,
-                'updated_at'    => $now,
+                'created_at' => $now,
+                'updated_at' => $now,
             ]);
         }
     }
 
 
-   /*  protected function upsertSSContainmentFromEBPS(string $bin, array $data): ?string{
+    /*  protected function upsertSSContainmentFromEBPS(string $bin, array $data): ?string{
 
-            if (
-                is_null(data_get($data, 'SepticTankLength')) &&
-                is_null(data_get($data, 'SepticTankWidth')) &&
-                is_null(data_get($data, 'SepticTankDepth')) &&
-                is_null(data_get($data, 'SepticTankLocationSanitation'))
-            ) {
-                return null;
-            }
+             if (
+                 is_null(data_get($data, 'SepticTankLength')) &&
+                 is_null(data_get($data, 'SepticTankWidth')) &&
+                 is_null(data_get($data, 'SepticTankDepth')) &&
+                 is_null(data_get($data, 'SepticTankLocationSanitation'))
+             ) {
+                 return null;
+             }
 
-            $now          = now();
-            $rawLocation  = data_get($data, 'SepticTankLocationSanitation');
-            $mappedLocation = $rawLocation;
+             $now          = now();
+             $rawLocation  = data_get($data, 'SepticTankLocationSanitation');
+             $mappedLocation = $rawLocation;
 
-            $length = data_get($data, 'SepticTankLength');
-            $width  = data_get($data, 'SepticTankWidth');
-            $depth  = data_get($data, 'SepticTankDepth');
+             $length = data_get($data, 'SepticTankLength');
+             $width  = data_get($data, 'SepticTankWidth');
+             $depth  = data_get($data, 'SepticTankDepth');
 
-            $existingLink = DB::table('building_info.build_contains')
-                ->where('bin', $bin)
-                ->first();
+             $existingLink = DB::table('building_info.build_contains')
+                 ->where('bin', $bin)
+                 ->first();
 
-      
 
-            if ($existingLink) {
-                // -------- UPDATE existing containment --------
-                $containmentId = $existingLink->containment_id;
 
-                DB::table('fsm.containments')
-                    ->where('id', $containmentId)
-                    ->update([
-                        'location'    => $mappedLocation,
-                        'tank_length' => $length,
-                        'tank_width'  => $width,
-                        'depth'       => $depth,
-                        'updated_at'  => $now,
-                    ]);
+             if ($existingLink) {
+                 // -------- UPDATE existing containment --------
+                 $containmentId = $existingLink->containment_id;
 
-                return $containmentId;
-            }
-            else {
-                    $containmentId = $this->nextContainmentId();
+                 DB::table('fsm.containments')
+                     ->where('id', $containmentId)
+                     ->update([
+                         'location'    => $mappedLocation,
+                         'tank_length' => $length,
+                         'tank_width'  => $width,
+                         'depth'       => $depth,
+                         'updated_at'  => $now,
+                     ]);
 
-                    DB::table('fsm.containments')->insert([
-                        'id'          => $containmentId,
-                        'location'    => $mappedLocation,
-                        'tank_length' => $length,
-                        'tank_width'  => $width,
-                        'depth'       => $depth,
-                        'created_at'  => $now,
-                        'updated_at'  => $now,
-                    ]);
+                 return $containmentId;
+             }
+             else {
+                     $containmentId = $this->nextContainmentId();
 
-                    DB::table('building_info.build_contains')->insert([
-                        'bin'            => $bin,
-                        'containment_id' => $containmentId,
-                        'created_at'     => $now,
-                        'updated_at'     => $now,
-                    ]);
+                     DB::table('fsm.containments')->insert([
+                         'id'          => $containmentId,
+                         'location'    => $mappedLocation,
+                         'tank_length' => $length,
+                         'tank_width'  => $width,
+                         'depth'       => $depth,
+                         'created_at'  => $now,
+                         'updated_at'  => $now,
+                     ]);
 
-                    return $containmentId;
-                }
+                     DB::table('building_info.build_contains')->insert([
+                         'bin'            => $bin,
+                         'containment_id' => $containmentId,
+                         'created_at'     => $now,
+                         'updated_at'     => $now,
+                     ]);
 
-            // 2) No existing link → create new containment + pivot
-            $containmentId = $this->nextContainmentId();
+                     return $containmentId;
+                 }
 
-            DB::table('fsm.containments')->insert([
-                'id'          => $containmentId,
-                'location'    => $mappedLocation,
-                'tank_length' => $length,
-                'tank_width'  => $width,
-                'depth'       => $depth,
-                'created_at'  => $now,
-                'updated_at'  => $now,
-            ]);
+             // 2) No existing link → create new containment + pivot
+             $containmentId = $this->nextContainmentId();
 
-            DB::table('building_info.build_contains')->insert([
-                'bin'            => $bin,
-                'containment_id' => $containmentId,
-                'created_at'     => $now,
-                'updated_at'     => $now,
-            ]);
+             DB::table('fsm.containments')->insert([
+                 'id'          => $containmentId,
+                 'location'    => $mappedLocation,
+                 'tank_length' => $length,
+                 'tank_width'  => $width,
+                 'depth'       => $depth,
+                 'created_at'  => $now,
+                 'updated_at'  => $now,
+             ]);
 
-            return $containmentId;
-    } */
-   
-    private function resolveContainmentTypeIdFromOutlet(?string $outlet): ?int{
-        $v = strtolower(trim((string)$outlet));
+             DB::table('building_info.build_contains')->insert([
+                 'bin'            => $bin,
+                 'containment_id' => $containmentId,
+                 'created_at'     => $now,
+                 'updated_at'     => $now,
+             ]);
+
+             return $containmentId;
+     } */
+
+    private function resolveContainmentTypeIdFromOutlet(?string $outlet): ?int
+    {
+        $v = strtolower(trim((string) $outlet));
 
         $label = match (true) {
             str_contains($v, 'sewer') => 'Septic Tank connected to Sewer Network',
-            str_contains($v, 'soak')  => 'Septic Tank connected to Soak Pit',
+            str_contains($v, 'soak') => 'Septic Tank connected to Soak Pit',
             $v === 'none' || $v === '' || str_contains($v, 'without')
-                                    => 'Septic Tank without Outlet Connection',
-            default                   => 'Septic Tank with Unknown Outlet Connection', // safer
+            => 'Septic Tank without Outlet Connection',
+            default => 'Septic Tank with Unknown Outlet Connection', // safer
         };
 
         return DB::table('fsm.containment_types')
@@ -942,20 +1393,21 @@ class EbpsBuildingController extends Controller
             ->value('id');
     }
 
-    protected function upsertSSContainmentFromEBPS(string $bin, array $data): ?string{
+    protected function upsertSSContainmentFromEBPS(string $bin, array $data): ?string
+    {
         // Super Structure payload keys
-        $length   = data_get($data, 'SepticTankLength');
-        $width    = data_get($data, 'SepticTankWidth');
-        $depth    = data_get($data, 'SepticTankDepth');
+        $length = data_get($data, 'SepticTankLength');
+        $width = data_get($data, 'SepticTankWidth');
+        $depth = data_get($data, 'SepticTankDepth');
         $location = data_get($data, 'SepticTankLocationSanitation'); // SS key
-        $outlet   = data_get($data, 'SepticOutletpipe');             // e.g. "Soak Pit"
+        $outlet = data_get($data, 'SepticOutletpipe');             // e.g. "Soak Pit"
 
         // skip if no septic fields
         if ($length === null && $width === null && $depth === null && $location === null) {
             return null;
         }
 
-        $now    = now();
+        $now = now();
         $typeId = $this->resolveContainmentTypeIdFromOutlet($outlet); // helper below
 
         $existingLink = DB::table('building_info.build_contains')
@@ -968,12 +1420,12 @@ class EbpsBuildingController extends Controller
             DB::table('fsm.containments')
                 ->where('id', $containmentId)
                 ->update([
-                    'type_id'     => $typeId,
-                    'location'    => $location,
+                    'type_id' => $typeId,
+                    'location' => $location,
                     'tank_length' => $length,
-                    'tank_width'  => $width,
-                    'depth'       => $depth,
-                    'updated_at'  => $now,
+                    'tank_width' => $width,
+                    'depth' => $depth,
+                    'updated_at' => $now,
                 ]);
 
             return (string) $containmentId;
@@ -982,134 +1434,149 @@ class EbpsBuildingController extends Controller
         $containmentId = $this->nextContainmentId();
 
         DB::table('fsm.containments')->insert([
-            'id'          => $containmentId,
-            'type_id'     => $typeId,
-            'location'    => $location,
+            'id' => $containmentId,
+            'type_id' => $typeId,
+            'location' => $location,
             'tank_length' => $length,
-            'tank_width'  => $width,
-            'depth'       => $depth,
-            'created_at'  => $now,
-            'updated_at'  => $now,
+            'tank_width' => $width,
+            'depth' => $depth,
+            'created_at' => $now,
+            'updated_at' => $now,
         ]);
 
         DB::table('building_info.build_contains')->insert([
-            'bin'            => $bin,
+            'bin' => $bin,
             'containment_id' => $containmentId,
-            'created_at'     => $now,
-            'updated_at'     => $now,
+            'created_at' => $now,
+            'updated_at' => $now,
         ]);
 
         return (string) $containmentId;
     }
 
 
-    protected function createSSContainmentInspectionAndQuestions(array $data): ?string{
+    protected function createSSContainmentInspectionAndQuestions(array $data): ?string
+    {
         $ebpsId = data_get($data, 'Bldgprmt_TID');
 
-            if (is_null($ebpsId)) {
-                return null;
+        if (is_null($ebpsId)) {
+            return null;
+        }
+
+        // 2) If payload has nothing inspection-related, skip insert
+        // (adjust this list depending on what you consider "minimum")
+        $allNull = (
+            is_null(data_get($data, 'IsSepticTankSealed')) &&
+            is_null(data_get($data, 'IsSepticCompartments')) &&
+            is_null(data_get($data, 'IsSepticTankDepth')) &&
+            is_null(data_get($data, 'IsLenGretDesign')) &&
+            is_null(data_get($data, 'IsWidGretDesign')) &&
+            is_null(data_get($data, 'IsLenSepticDouble')) &&
+            is_null(data_get($data, 'IsChamberLength')) &&
+            is_null(data_get($data, 'IsPartWallDepth')) &&
+            is_null(data_get($data, 'OutletPipeConectionDesigner')) &&
+            is_null(data_get($data, 'SepticTankLocationSanitation')) &&
+            is_null(data_get($data, 'OutletPipeConnectSanitaion')) &&
+            is_null(data_get($data, 'inspectedDate'))
+        );
+
+        if ($allNull) {
+            return null;
+        }
+
+        if (!Schema::hasTable('fsm.containment_inspections')) {
+            \Log::channel('ebps')->warning('Skipping EBPS containment inspection sync because table is missing', [
+                'table' => 'fsm.containment_inspections',
+                'ebps_id' => $ebpsId,
+            ]);
+
+            return null;
+        }
+
+        $now = now();
+
+        // --- helpers ---
+        $toBool = function ($v) {
+            if (is_bool($v) || is_null($v))
+                return $v;
+
+            if (is_string($v)) {
+                $vv = strtolower(trim($v));
+                if ($vv === 'true' || $vv === '1' || $vv === 'yes')
+                    return true;
+                if ($vv === 'false' || $vv === '0' || $vv === 'no')
+                    return false;
             }
 
-            // 2) If payload has nothing inspection-related, skip insert
-            // (adjust this list depending on what you consider "minimum")
-            $allNull = (
-                is_null(data_get($data, 'IsSepticTankSealed')) &&
-                is_null(data_get($data, 'IsSepticCompartments')) &&
-                is_null(data_get($data, 'IsSepticTankDepth')) &&
-                is_null(data_get($data, 'IsLenGretDesign')) &&
-                is_null(data_get($data, 'IsWidGretDesign')) &&
-                is_null(data_get($data, 'IsLenSepticDouble')) &&
-                is_null(data_get($data, 'IsChamberLength')) &&
-                is_null(data_get($data, 'IsPartWallDepth')) &&
-                is_null(data_get($data, 'OutletPipeConectionDesigner')) &&
-                is_null(data_get($data, 'SepticTankLocationSanitation')) &&
-                is_null(data_get($data, 'OutletPipeConnectSanitaion')) &&
-                is_null(data_get($data, 'inspectedDate'))
-            );
+            if (is_numeric($v))
+                return ((int) $v) === 1;
 
-            if ($allNull) {
+            return null; // fallback
+        };
+
+        $toDate = function ($v) {
+            if (empty($v))
+                return null;
+            try {
+                // accepts "2025-11-18T16:34:01.177" or "2025-11-18"
+                return Carbon::parse($v)->toDateString();
+            } catch (\Throwable $e) {
                 return null;
             }
+        };
 
-            $now = now();
+        // 3) Map payload -> table columns
+        $payload = [
+            'ebps_id' => (string) $ebpsId,
 
-            // --- helpers ---
-            $toBool = function ($v) {
-                if (is_bool($v) || is_null($v)) return $v;
+            'septic_tank_sealed' => $toBool(data_get($data, 'IsSepticTankSealed')),
+            'septic_compartments' => $toBool(data_get($data, 'IsSepticCompartments')),
+            'depth_of_septic_tank' => $toBool(data_get($data, 'IsSepticTankDepth')),
+            'length_in_design' => $toBool(data_get($data, 'IsLenGretDesign')),
+            'width_in_design' => $toBool(data_get($data, 'IsWidGretDesign')),
+            'range_of_septic_tank' => $toBool(data_get($data, 'IsLenSepticDouble')),
+            'septic_tank_chamber_requirement' => $toBool(data_get($data, 'IsChamberLength')),
 
-                if (is_string($v)) {
-                    $vv = strtolower(trim($v));
-                    if ($vv === 'true' || $vv === '1' || $vv === 'yes') return true;
-                    if ($vv === 'false' || $vv === '0' || $vv === 'no') return false;
-                }
+            // NOTE: name mismatch in your DB schema vs payload; best-effort mapping:
+            'holes_in_partition_wall' => $toBool(data_get($data, 'IsPartWallDepth')),
 
-                if (is_numeric($v)) return ((int)$v) === 1;
+            'septic_tank_outlet_pipe' => data_get($data, 'OutletPipeConectionDesigner'),
+            'septic_tank_location' => data_get($data, 'SepticTankLocationSanitation'),
+            'septic_tank_manhole' => null, // no key in payload
+            'date_of_manhole' => $toDate(data_get($data, 'inspectedDate')),
 
-                return null; // fallback
-            };
+            'outlet_connection_design' => data_get($data, 'OutletPipeConectionDesigner'),
+            'outlet_connection_field' => data_get($data, 'OutletPipeConnectSanitaion'),
 
-            $toDate = function ($v) {
-                if (empty($v)) return null;
-                try {
-                    // accepts "2025-11-18T16:34:01.177" or "2025-11-18"
-                    return Carbon::parse($v)->toDateString();
-                } catch (\Throwable $e) {
-                    return null;
-                }
-            };
+            // keep your default false unless you set it elsewhere
+            // 'compliance_status'            => false,
 
-            // 3) Map payload -> table columns
-            $payload = [
-                'ebps_id'                         => (string) $ebpsId,
+            'updated_at' => $now,
+        ];
 
-                'septic_tank_sealed'              => $toBool(data_get($data, 'IsSepticTankSealed')),
-                'septic_compartments'             => $toBool(data_get($data, 'IsSepticCompartments')),
-                'depth_of_septic_tank'            => $toBool(data_get($data, 'IsSepticTankDepth')),
-                'length_in_design'                => $toBool(data_get($data, 'IsLenGretDesign')),
-                'width_in_design'                 => $toBool(data_get($data, 'IsWidGretDesign')),
-                'range_of_septic_tank'            => $toBool(data_get($data, 'IsLenSepticDouble')),
-                'septic_tank_chamber_requirement' => $toBool(data_get($data, 'IsChamberLength')),
+        // Remove nulls you don't want to overwrite (optional)
+        // If you WANT nulls to overwrite, remove this filter.
+        $payloadForUpdate = array_filter($payload, fn($v) => $v !== null);
 
-                // NOTE: name mismatch in your DB schema vs payload; best-effort mapping:
-                'holes_in_partition_wall'         => $toBool(data_get($data, 'IsPartWallDepth')),
+        // 4) Upsert (update if exists else insert)
+        $exists = DB::table('fsm.containment_inspections')
+            ->where('ebps_id', (string) $ebpsId)
+            ->exists();
 
-                'septic_tank_outlet_pipe'         => data_get($data, 'OutletPipeConectionDesigner'),
-                'septic_tank_location'            => data_get($data, 'SepticTankLocationSanitation'),
-                'septic_tank_manhole'             => null, // no key in payload
-                'date_of_manhole'                 => $toDate(data_get($data, 'inspectedDate')),
-
-                'outlet_connection_design'        => data_get($data, 'OutletPipeConectionDesigner'),
-                'outlet_connection_field'         => data_get($data, 'OutletPipeConnectSanitaion'),
-
-                // keep your default false unless you set it elsewhere
-                // 'compliance_status'            => false,
-
-                'updated_at'                      => $now,
-            ];
-
-            // Remove nulls you don't want to overwrite (optional)
-            // If you WANT nulls to overwrite, remove this filter.
-            $payloadForUpdate = array_filter($payload, fn($v) => $v !== null);
-
-            // 4) Upsert (update if exists else insert)
-            $exists = DB::table('fsm.containment_inspections')
+        if ($exists) {
+            DB::table('fsm.containment_inspections')
                 ->where('ebps_id', (string) $ebpsId)
-                ->exists();
-
-            if ($exists) {
-                DB::table('fsm.containment_inspections')
-                    ->where('ebps_id', (string) $ebpsId)
-                    ->update($payloadForUpdate);
-
-                return (string) $ebpsId;
-            }
-
-            // Insert requires created_at
-            $payload['created_at'] = $now;
-
-            DB::table('fsm.containment_inspections')->insert($payload);
+                ->update($payloadForUpdate);
 
             return (string) $ebpsId;
+        }
+
+        // Insert requires created_at
+        $payload['created_at'] = $now;
+
+        DB::table('fsm.containment_inspections')->insert($payload);
+
+        return (string) $ebpsId;
 
 
     }
@@ -1117,61 +1584,59 @@ class EbpsBuildingController extends Controller
     protected function handleBuildingComplition(Request $request)
     {
         try {
-            $data = $request->all();
+            $data = $this->normalizeEbpsPayload($request->all(), 'Completion');
             /* dd('DATA RECEIVED', $data); */
-            // Accept all EBPS permit-ID spellings currently sent by clients.
-            $ebpsId = $data['BldgPrmt_TID']
-                ?? $data['Bldgprmt_TID']
-                ?? $data['Bldgprmt_tid']
-                ?? null;
+            // EBPS id can come as Bldgprmt_tid OR Bldgprmt_TID
+            $ebpsId = $data['Bldgprmt_TID'] ?? $data['Bldgprmt_tid'] ?? null;
 
             /* dd($ebpsId); */
 
             if (!$ebpsId) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Missing BldgPrmt_TID / Bldgprmt_TID / Bldgprmt_tid in payload',
+                    'responseCode' => '422',
+                    'error_code' => 'VALIDATION_ERROR',
+                    'message' => 'Invalid EBPS payload. Flat table was not updated.',
+                    'errors' => [
+                        'Bldgprmt_TID' => ['Missing Bldgprmt_tid / Bldgprmt_TID in payload.'],
+                    ],
                 ], 422);
             }
 
             // normalize key so the rest of code uses one key
             $data['Bldgprmt_TID'] = $ebpsId;
+            $data['BldgPrmt_TID'] = $ebpsId;
 
-            // Save flat table + also update building/owner/containment (next step)
+            $validationError = $this->validateIncomingPayload($data);
+            if ($validationError) {
+                return $validationError;
+            }
+
             $this->insertCompletionDataInFlatTable($data);
-            $building = $this->upsertCompletionBuildingFromEBPS($data);
-            $this->saveCompletionImagesByBin(
-                $building->bin,
-                $data['Photos'] ?? []
-            );
-            $this->upsertCompletionOwnerFromEBPS($building->bin, $data);
-            $this->upsertCompletionContainmentFromEBPS($building->bin, $data);
+            $this->processAfterResponse('Completion', $data);
 
-            return response()->json([
-                'success' => true,
-                'message' => 'Completion data saved successfully'
-            ], 200);
+            return $this->successResponse($data, 'Completion');
 
         } catch (\Throwable $e) {
-            \Log::error('Failed inserting Completion flat table data', [
+            \Log::channel('ebps')->error('Failed inserting Completion flat table data', [
                 'ebps_id' => $data['Bldgprmt_TID'] ?? null,
-                'error'   => $e->getMessage(),
+                'error' => $e->getMessage(),
             ]);
 
             return response()->json([
                 'success' => false,
+                'responseCode' => '500',
+                'error_code' => 'EXCEPTION',
                 'message' => 'Failed to insert Completion data',
-                'error'   => $e->getMessage()
+                'error_details' => $e->getMessage(),
             ], 500);
         }
     }
 
-    protected function insertCompletionDataInFlatTable(array $data){
-    // ---------- 1) EBPS ID & image saving ----------
-        $ebpsId = $data['BldgPrmt_TID']
-            ?? $data['Bldgprmt_TID']
-            ?? $data['Bldgprmt_tid']
-            ?? null;
+    protected function insertCompletionDataInFlatTable(array $data)
+    {
+        // ---------- 1) EBPS ID & image saving ----------
+        $ebpsId = $data['Bldgprmt_TID'] ?? $data['Bldgprmt_tid'] ?? null;
 
         $image1 = null;
         $image2 = null;
@@ -1190,8 +1655,8 @@ class EbpsBuildingController extends Controller
                     break; // only up to 3
                 }
 
-                $slot    = $index + 1; // 1,2,3
-                $base64  = $photo['Base64Image'] ?? null;
+                $slot = $index + 1; // 1,2,3
+                $base64 = $photo['Base64Image'] ?? null;
                 $docFile = $photo['DocImgFile'] ?? null;
 
                 // extension from DocImgFile or default jpg
@@ -1201,7 +1666,7 @@ class EbpsBuildingController extends Controller
                 }
 
                 $fileName = 'image_' . $slot . '.' . $ext;
-                $path     = $folder . '/' . $fileName;
+                $path = $folder . '/' . $fileName;
 
                 if ($base64) {
                     try {
@@ -1222,63 +1687,97 @@ class EbpsBuildingController extends Controller
                             }
                         }
                     } catch (\Throwable $e) {
-                        \Log::error('Error saving completion image', [
+                        \Log::channel('ebps')->error('Error saving completion image', [
                             'ebps_id' => $ebpsId,
-                            'slot'    => $slot,
-                            'error'   => $e->getMessage(),
+                            'slot' => $slot,
+                            'error' => $e->getMessage(),
                         ]);
                     }
                 }
             }
         }
 
-        // ---------- 2) Update the one latest-state flat row for this permit ----------
-        $this->upsertLatestFlatRecord($ebpsId, [
-            // Meta
-            'transaction_type'   => $data['TransactionType_Nm']
-                                        ?? $data['TransactionType']
-                                        ?? 'Completion',
-            'application_number' => $data['ApplicationNumber'] ?? null,
+        // ---------- 2) Insert only fields that exist in completion payload ----------
+        DB::table('ebps_flat_table.ebps_building_info')->updateOrInsert(
+            [
+                'bldgprmt_tid' => $ebpsId,
+            ],
+            [
+                // IDs / meta
+                'bldgprmt_tid' => $ebpsId,
+                'transaction_type' => $data['TransactionType_Nm'] ?? null,
+                'application_number' => $data['ApplicationNumber'] ?? null,
+                'structure_type' => $this->resolveEbpsStructureTypeName(data_get($data, 'structureType')),
 
-            // codes
-            'road_code'          => $data['RodeCode'] ?? null,
-            'sewer_code'         => $data['SewerCode'] ?? null,
+                // codes
+                'road_code' => $data['RodeCode'] ?? null,
+                'sewer_code' => $data['SewerCode'] ?? null,
+                'ward' => data_get($data, 'Ward'),
+                'map_sheet' => data_get($data, 'MapSheet'),
+                'land_parcel' => data_get($data, 'LandPrcl'),
+                'land_area_sq_ft' => data_get($data, 'LandAreaSqFt'),
+                'land_area_sq_m' => data_get($data, 'LandAreaSqM'),
 
-            // use & construction
-            'functional_use'     => $data['buildingPurposeNm'] ?? null,
-            'construction_date'  => $data['Construction_Date'] ?? null,
+                // use & construction
+                'functional_use' => $this->resolveEbpsFunctionalUseName(data_get($data, 'buildingPurposeNm')),
+                'construction_date' => $data['Construction_Date'] ?? null,
 
-            // septic dimensions (they’re in payload, even if null)
-            'length'             => isset($data['SepticTankLength']) ? (float) $data['SepticTankLength'] : null,
-            'width'              => isset($data['SepticTankWidth'])  ? (float) $data['SepticTankWidth']  : null,
-            'depth'              => isset($data['SepticTankDepth'])  ? (float) $data['SepticTankDepth']  : null,
+                // septic dimensions (they’re in payload, even if null)
+                'length' => isset($data['SepticTankLength']) ? (float) $data['SepticTankLength'] : null,
+                'width' => isset($data['SepticTankWidth']) ? (float) $data['SepticTankWidth'] : null,
+                'depth' => isset($data['SepticTankDepth']) ? (float) $data['SepticTankDepth'] : null,
+                'first_chamber_length' => data_get($data, 'FirstChamberLength'),
+                'septic_tank_location' => data_get($data, 'SepticTankLocation'),
+                'septic_outlet_pipe' => data_get($data, 'SepticOutletpipe'),
+                'no_of_users' => data_get($data, 'NoOfUser'),
 
-            // outlet sanitation
-            'outlet_pipe_connect_sanitation' => $data['OutletPipeConnectSanitaion'] ?? null,
+                // outlet sanitation
+                'outlet_pipe_connect_sanitation' => $data['OutletPipeConnectSanitaion'] ?? null,
 
-            // owner & contact
-            'owner'       => $data['HouseOwnerNm'] ?? null,
-            'gender'      => isset($data['gender']) ? trim($data['gender']) : null,
-            'contact_no'  => $data['contact_no'] ?? null,
-            'floor_count' => isset($data['NoOfStorey']) ? (int) $data['NoOfStorey'] : null,
+                // owner & contact
+                'owner' => $data['HouseOwnerNm'] ?? null,
+                'gender' => isset($data['gender']) ? trim($data['gender']) : null,
+                'contact_no' => $data['contact_no'] ?? null,
+                'citizenship_number' => data_get($data, 'citizenshipNum'),
+                'floor_count' => $this->nullableInt(data_get($data, 'NoOfStorey')),
 
-            // location
-            'location'    => $data['Location'] ?? null,
+                // location
+                'location' => $data['Location'] ?? data_get($data, 'ToleName'),
 
-            // footprints
-            'ward_building_footprint'     => !empty($data['Field_footprint'])
-                                                ? $data['Field_footprint']
-                                                : null,
-            'designer_building_footprint' => !empty($data['Designer_footprint'])
-                                                ? $data['Designer_footprint']
-                                                : null,
+                // footprints
+                'lat_designer' => data_get($data, 'Designer_Latitude'),
+                'long_designer' => data_get($data, 'Designer_Longitude'),
+                'lat_ward' => data_get($data, 'Field_Latitude'),
+                'long_ward' => data_get($data, 'Field_Longitude'),
+                'ward_building_footprint' => $data['Field_footprint'] ?? null,
+                'designer_building_footprint' => $data['Designer_footprint'] ?? null,
+                'bldg_approve_date' => data_get($data, 'BldgApproveDate'),
+                'submitted_at' => data_get($data, 'BldgApproveDate'),
+                'issepticsealed' => data_get($data, 'IsSepticSealed'),
+                'issepticcompartments' => data_get($data, 'IsSepticCompartments'),
+                'isseptictankdepth' => data_get($data, 'IsSepticTankDepth'),
+                'islengretdesign' => data_get($data, 'IsLenGretDesign') ?? data_get($data, 'isLenWidDesign'),
+                'iswidgretdesign' => data_get($data, 'IsWidGretDesign') ?? data_get($data, 'isLenWidDesign'),
+                'islensepticdouble' => data_get($data, 'IsLenSepticDouble'),
+                'ischamberlength' => data_get($data, 'IsChamberLength'),
+                'ispipeinoutletlevel' => data_get($data, 'IsPipeInOutletLevel'),
+                'ispartwalldepth' => data_get($data, 'IsPartWallDepth'),
+                'isinnoutletsection' => data_get($data, 'IsInNOutLetSection'),
+                'inspecteddate' => data_get($data, 'inspectedDate'),
 
-            // images
-            'image_1'     => $image1,
-            'image_2'     => $image2,
-            'image_3'     => $image3,
+                // images
+                'image_1' => $image1,
+                'image_2' => $image2,
+                'image_3' => $image3,
+                'outlet_conn_to' => data_get($data, 'outletConnTo'),
+                'islenwiddesign' => data_get($data, 'isLenWidDesign'),
+                'septic_loc' => data_get($data, 'septicLoc'),
 
-        ]);
+                // timestamps
+                'created_at' => Carbon::now(),
+                'updated_at' => Carbon::now(),
+            ]
+        );
     }
 
     protected function saveCompletionImagesByBin(string $bin, array $photos): void
@@ -1291,13 +1790,15 @@ class EbpsBuildingController extends Controller
         Storage::disk('public')->makeDirectory($folder);
 
         foreach ($photos as $index => $photo) {
-            if ($index > 2) break; // max 3 images
+            if ($index > 2)
+                break; // max 3 images
 
-            $slot    = $index + 1;
-            $base64  = $photo['Base64Image'] ?? null;
+            $slot = $index + 1;
+            $base64 = $photo['Base64Image'] ?? null;
             $docFile = $photo['DocImgFile'] ?? null;
 
-            if (!$base64) continue;
+            if (!$base64)
+                continue;
 
             $ext = pathinfo($docFile ?? '', PATHINFO_EXTENSION) ?: 'jpg';
             $fileName = 'completion_' . $slot . '.' . $ext;
@@ -1309,14 +1810,15 @@ class EbpsBuildingController extends Controller
                 }
 
                 $decoded = base64_decode($base64);
-                if ($decoded === false) continue;
+                if ($decoded === false)
+                    continue;
 
                 Storage::disk('public')->put($path, $decoded);
 
             } catch (\Throwable $e) {
-                \Log::error('Completion image save failed', [
-                    'bin'   => $bin,
-                    'slot'  => $slot,
+                \Log::channel('ebps')->error('Completion image save failed', [
+                    'bin' => $bin,
+                    'slot' => $slot,
                     'error' => $e->getMessage(),
                 ]);
             }
@@ -1326,119 +1828,129 @@ class EbpsBuildingController extends Controller
     protected function upsertCompletionBuildingFromEBPS(array $data): Building
     {
         $ebpsId = (string) (
-        data_get($data, 'Bldgprmt_TID') ??
-        data_get($data, 'Bldgprmt_tid') ??
-        data_get($data, 'BldgPrmt_TID')
+            data_get($data, 'Bldgprmt_TID') ??
+            data_get($data, 'Bldgprmt_tid') ??
+            data_get($data, 'BldgPrmt_TID')
         );
 
         if ($ebpsId === '') {
-        throw new \InvalidArgumentException('Bldgprmt_TID (EBPS ID) is required for Completion.');
+            throw new \InvalidArgumentException('Bldgprmt_TID (EBPS ID) is required for Completion.');
         }
 
         $constructionStatus = 'Completion';
-        $building = Building::where('ebps_id', $ebpsId)->first();
+        $building = Building::withTrashed()->where('ebps_id', $ebpsId)->first();
 
         // ---------------- CASE 1: Not found → create new building + BIN ----------------
         if (!$building) {
             $building = new Building();
 
-            $maxBIN  = Building::max('bin'); // 'B000123' or null
-            $numeric = (int) preg_replace('/\D/', '', $maxBIN ?? '0');
-            $building->bin = 'B' . sprintf('%06d', $numeric + 1);
+            $building->bin = $this->nextBuildingBin();
 
             $building->ebps_id = $ebpsId;
+        } elseif ($building->trashed()) {
+            $building->restore();
         }
 
-            // ---------------- CASE 2: Found → update existing building ----------------
-            $building->ebps_id = $ebpsId;
-            $building->construction_status = $constructionStatus;
+        // ---------------- CASE 2: Found → update existing building ----------------
+        $building->ebps_id = $ebpsId;
+        $building->construction_status = $constructionStatus;
 
-            // Completion payload uses Location (not ToleName usually)
-            $ward     = data_get($data, 'Ward');      // may be null in completion
-            $locality = data_get($data, 'Location')   // completion payload
-                    ?? data_get($data, 'ToleName');   // fallback
+        // Completion payload uses Location (not ToleName usually)
+        $ward = data_get($data, 'Ward');      // may be null in completion
+        $locality = data_get($data, 'Location')   // completion payload
+            ?? data_get($data, 'ToleName');   // fallback
 
-            if (!is_null($ward)) {
-                $building->ward = $ward;
+        if (!is_null($ward)) {
+            $building->ward = $ward;
+        }
+        if (!is_null($locality)) {
+            $building->house_locality = $locality;
+        }
+
+        $taxCode = data_get($data, 'tax_code');
+        if (!is_null($taxCode)) {
+            $building->tax_code = $taxCode;
+        }
+
+        $floors = $this->nullableInt(data_get($data, 'NoOfStorey'));
+        if (!is_null($floors)) {
+            $building->floor_count = $floors;
+        }
+
+        $functionalUseId = $this->resolveEbpsFunctionalUseId(data_get($data, 'buildingPurposeNm'));
+        if ($functionalUseId) {
+            $building->functional_use_id = $functionalUseId;
+        }
+        $structureTypeId = $this->resolveEbpsStructureTypeId(data_get($data, 'structureType'));
+        if ($structureTypeId) {
+            $building->structure_type_id = $structureTypeId;
+        }
+
+        // Use category ("Residential", etc.)
+        $useCategoryName = (string) data_get($data, 'buildingPurposeNm');
+        if (!empty($useCategoryName)) {
+            $useCategoryId = $this->resolveUseCategoryIdByName($useCategoryName);
+            if ($useCategoryId) {
+                $building->use_category_id = $useCategoryId;
             }
-            if (!is_null($locality)) {
-                $building->house_locality = $locality;
-            }
+        }
 
-            $taxCode = data_get($data, 'tax_code');
-            if (!is_null($taxCode)) {
-                $building->tax_code = $taxCode;
-            }
+        // Prefer field footprint over designer footprint
+        $footprintJson = data_get($data, 'Field_footprint')
+            ?: data_get($data, 'Designer_footprint');
 
-            $floors = data_get($data, 'NoOfStorey');
-            if (!is_null($floors)) {
-                $building->floor_count = (int) $floors;
-            }
+        $geomExpr = $this->buildMultiPolygonFromFootprint($footprintJson);
+        if ($geomExpr) {
+            $building->geom = $geomExpr;
+        }
 
-            // Use category ("Residential", etc.)
-            $useCategoryName = (string) data_get($data, 'buildingPurposeNm');
-            if (!empty($useCategoryName)) {
-                $useCategoryId = $this->resolveUseCategoryIdByName($useCategoryName);
-                if ($useCategoryId) {
-                    $building->use_category_id = $useCategoryId;
-                }
-            }
+        $building->save();
 
-            // Prefer field footprint over designer footprint
-            $footprintJson = data_get($data, 'Field_footprint')
-                ?: data_get($data, 'Designer_footprint');
-
-            $geomExpr = $this->buildMultiPolygonFromFootprint($footprintJson);
-            if ($geomExpr) {
-                $building->geom = $geomExpr;
-            }
-
-            $building->save();
-
-            return $building;
+        return $building;
 
     }
 
     protected function upsertCompletionOwnerFromEBPS(string $bin, array $data): void
     {
         $normalize = function ($value) {
-        if ($value === null) return null;
+            if ($value === null)
+                return null;
 
-        if (is_array($value)) {
-            $parts = array_filter(array_map('trim', $value));
+            if (is_array($value)) {
+                $parts = array_filter(array_map('trim', $value));
+                return $parts ? implode(', ', $parts) : null;
+            }
+
+            $parts = array_filter(array_map('trim', explode(',', (string) $value)));
             return $parts ? implode(', ', $parts) : null;
-        }
-
-        $parts = array_filter(array_map('trim', explode(',', (string)$value)));
-        return $parts ? implode(', ', $parts) : null;
         };
 
-        $ownerName   = $normalize(data_get($data, 'HouseOwnerNm'));
+        $ownerName = $normalize(data_get($data, 'HouseOwnerNm'));
         $ownerGender = $normalize(data_get($data, 'gender'));
-        $phone       = $normalize(data_get($data, 'contact_no'));
-        $now         = now();
+        $phone = $normalize(data_get($data, 'contact_no'));
+        $now = now();
 
         // If payload has nothing, skip (optional)
         if (is_null($ownerName) && is_null($ownerGender) && is_null($phone)) {
             return;
         }
 
-        $query  = DB::table('building_info.owners')->where('bin', $bin);
+        $query = DB::table('building_info.owners')->where('bin', $bin);
         $exists = $query->whereNull('deleted_at')->exists(); // if soft delete
 
         // Null-safe update (don’t wipe with null)
         $payload = array_filter([
-            'owner_name'    => $ownerName,
-            'owner_gender'  => $ownerGender,
+            'owner_name' => $ownerName,
+            'owner_gender' => $ownerGender,
             'owner_contact' => $phone,
-            'updated_at'    => $now,
+            'updated_at' => $now,
         ], fn($v) => $v !== null && $v !== '');
 
         if ($exists) {
             $query->update($payload);
         } else {
             DB::table('building_info.owners')->insert($payload + [
-                'bin'        => $bin,
+                'bin' => $bin,
                 'created_at' => $now,
             ]);
         }
@@ -1457,12 +1969,12 @@ class EbpsBuildingController extends Controller
 
         $now = now();
 
-        $rawLocation    = data_get($data, 'SepticTankLocationSanitation');
+        $rawLocation = data_get($data, 'SepticTankLocationSanitation');
         $mappedLocation = $rawLocation; // or $this->mapContainmentLocation($rawLocation);
 
         $length = data_get($data, 'SepticTankLength');
-        $width  = data_get($data, 'SepticTankWidth');
-        $depth  = data_get($data, 'SepticTankDepth');
+        $width = data_get($data, 'SepticTankWidth');
+        $depth = data_get($data, 'SepticTankDepth');
 
         // Check if BIN already linked to containment
         $existingLink = DB::table('building_info.build_contains')
@@ -1471,11 +1983,11 @@ class EbpsBuildingController extends Controller
 
         // Null-safe update fields
         $update = array_filter([
-            'location'    => $mappedLocation,
+            'location' => $mappedLocation,
             'tank_length' => $length,
-            'tank_width'  => $width,
-            'depth'       => $depth,
-            'updated_at'  => $now,
+            'tank_width' => $width,
+            'depth' => $depth,
+            'updated_at' => $now,
         ], fn($v) => $v !== null && $v !== '');
 
         if ($existingLink) {
@@ -1492,32 +2004,34 @@ class EbpsBuildingController extends Controller
         $containmentId = $this->nextContainmentId();
 
         DB::table('fsm.containments')->insert(array_filter([
-            'id'          => $containmentId,
-            'location'    => $mappedLocation,
+            'id' => $containmentId,
+            'location' => $mappedLocation,
             'tank_length' => $length,
-            'tank_width'  => $width,
-            'depth'       => $depth,
-            'created_at'  => $now,
-            'updated_at'  => $now,
+            'tank_width' => $width,
+            'depth' => $depth,
+            'created_at' => $now,
+            'updated_at' => $now,
         ], fn($v) => $v !== null && $v !== ''));
 
         DB::table('building_info.build_contains')->insert([
-            'bin'            => $bin,
+            'bin' => $bin,
             'containment_id' => $containmentId,
-            'created_at'     => $now,
-            'updated_at'     => $now,
+            'created_at' => $now,
+            'updated_at' => $now,
         ]);
 
         return $containmentId;
     }
 
 
-    protected function getStoryAdditionData(){
-        return response()->json(['success'=>false,'message'=>'Not implemented'],501);
+    protected function getStoryAdditionData()
+    {
+        return response()->json(['success' => false, 'message' => 'Not implemented'], 501);
     }
 
-    protected function getBuildingAbhilehikaranData(){
-        return response()->json(['success'=>false,'message'=>'Not implemented'],501);
+    protected function getBuildingAbhilehikaranData()
+    {
+        return response()->json(['success' => false, 'message' => 'Not implemented'], 501);
     }
 
 
